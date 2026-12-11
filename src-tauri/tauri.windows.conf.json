@@ -9,10 +9,10 @@
         "label": "main",
         "title": "Zrouter",
         "titleBarStyle": "Visible",
-        "width": 1280,
-        "height": 840,
-        "minWidth": 880,
-        "minHeight": 650,
+        "width": 1100,
+        "height": 650,
+        "minWidth": 1000,
+        "minHeight": 560,
         "center": true
       }
     ]

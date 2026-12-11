@@ -51,7 +51,7 @@ function fixture() {
       };
       case "z_companion": return profiles[args.profile];
       case "z_import_companion": {
-        const source = args.kind === "image" ? {image:"/mascot-night-mask.png"} : {video:"/sample.mp4"};
+        const source = args.kind === "image" ? {image:"/icons/claude.png"} : {video:"/sample.mp4"};
         return profiles[args.profile] = { ...profiles[args.profile], ...source, imported:true };
       }
       case "z_companion_options": return profiles[args.profile] = { ...profiles[args.profile], ...args };
@@ -338,7 +338,7 @@ const server = http.createServer(async (req,res) => {
     await menu.send("Page.bringToFront");
     await until(()=>menu.evalJS('document.documentElement.dataset.theme === "dark"'));
     await main.send("Page.bringToFront");
-    await until(()=>main.evalJS('document.querySelector("#mascot-art").getAttribute("src") === "/mascot-night-mask.png"'));
+    await until(()=>main.evalJS('document.querySelector("#mascot-art").getAttribute("src") === "/icons/claude.png" && !document.querySelector("#mascot-art").hidden'));
     await menu.send("Emulation.setEmulatedMedia",{features:[{name:"prefers-color-scheme",value:"light"}]});
     await main.send("Emulation.setEmulatedMedia",{features:[{name:"prefers-color-scheme",value:"light"}]});
     await until(()=>main.evalJS('document.documentElement.dataset.theme === "light"'));

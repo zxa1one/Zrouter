@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <script src="appearance.js"></script>
+  <title>Zrouter 菜单栏</title>
+  <link rel="stylesheet" href="theme.css">
+  <link rel="stylesheet" href="menu-bar.css">
+  <script defer src="menu-bar.js"></script>
+</head>
+<body>
+  <main class="popover" aria-label="Zrouter 菜单栏快捷控制">
+    <header>
+      <div><strong>Zrouter</strong><span id="status" class="status" role="status"><i></i><span>正在读取状态</span></span></div>
+      <button class="primary" id="toggle" disabled>启用路由</button>
+    </header>
+    <p id="error" role="alert" hidden></p>
+    <dl class="overview">
+      <div><dt>今日请求</dt><dd id="requests">—</dd></div>
+      <div><dt>今日估算费用</dt><dd id="cost">—</dd></div>
+      <div><dt>最近延迟</dt><dd id="latency">—</dd></div>
+    </dl>
+    <section aria-labelledby="route-title">
+      <div class="route-heading"><h2 id="route-title">极速切线</h2><select id="client" aria-label="客户端"></select></div>
+      <p id="active" class="active"></p>
+      <ul id="routes" aria-label="可选线路"></ul>
+    </section>
+    <footer><button id="open">打开主窗口</button><button id="quit">退出 Zrouter</button></footer>
+  </main>
+</body>
+</html>

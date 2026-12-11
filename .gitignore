@@ -1,0 +1,16 @@
+/node_modules/
+/src-tauri/target/
+/CC Route.app
+.DS_Store
+/Zrouter.app
+/*.dmg
+/.zrouter-*/
+/.env
+/.env.*
+/ui/mascot.jpg
+/ui/mascot-night.jpg
+/ui/mascot-night-mask.png
+/Assets/companion/*
+!/Assets/companion/README.txt
+/Assets/mascot/*
+!/Assets/mascot/README.txt

@@ -1,0 +1,25 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "app": {
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: http://asset.localhost; media-src 'self' http://asset.localhost; connect-src ipc: http://ipc.localhost; object-src 'none'; frame-src 'none'"
+    },
+    "windows": [
+      {
+        "label": "main",
+        "title": "Zrouter",
+        "titleBarStyle": "Visible",
+        "width": 1280,
+        "height": 840,
+        "minWidth": 880,
+        "minHeight": 650,
+        "center": true
+      }
+    ]
+  },
+  "bundle": {
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico", "icons/icon.png"],
+    "windows": { "nsis": { "installMode": "currentUser", "installerIcon": "icons/icon.ico" } }
+  }
+}

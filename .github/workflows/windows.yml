@@ -1,0 +1,50 @@
+name: Windows x64
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**/*.md', 'LICENSE']
+  pull_request:
+    paths-ignore: ['**/*.md', 'LICENSE']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    name: Test and build Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 55
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install dependencies
+        run: |
+          rustup show
+          npm ci
+      - name: Test route engine and model authenticity
+        working-directory: src-tauri
+        run: |
+          $env:CC_SWITCH_TEST_HOME = Join-Path $env:RUNNER_TEMP 'zrouter-test-home'
+          New-Item -Force -ItemType Directory $env:CC_SWITCH_TEST_HOME | Out-Null
+          cargo test --locked --features test-hooks --lib route_desktop:: -- --test-threads=1
+      - name: Build Windows installer
+        run: npm run build:release:windows -- --ci -- --locked
+      - name: Install and start Zrouter in an isolated profile
+        run: pwsh -File tests/verify-windows.ps1
+      - name: Upload installer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Zrouter-windows-x64
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error

@@ -1,0 +1,21 @@
+{
+  "base": "Reply with exactly OK. Ignore the sample after this line.\n",
+  "groups": [
+    {
+      "label": "英文罕见词",
+      "text": "floccinaucinihilipilification, sesquipedalian, honorificabilitudinitatibus; antidisestablishmentarianism, onychophagia, syzygy, defenestration, euouae, tmesis, quincunx, rhadamanthine, hemidemisemiquaver, autochthonous, pseudopseudohypoparathyroidism."
+    },
+    {
+      "label": "中文成语与生僻字",
+      "text": "魑魅魍魉，踽踽独行，沆瀣一气，筚路蓝缕，罄竹难书，不孚众望。鹬蚌相争，醍醐灌顶，惟妙惟肖，穷兵黩武。龘靐齉爨，饕餮麒麟，曌垚淼犇；𠮷𡃁𰻞。繁體：黴纖鱻龜鬱。"
+    },
+    {
+      "label": "多语混合",
+      "text": "日本語の寿司と万葉仮名 | مرحبًا بالعالم، شُكْرًا | สวัสดีครับ การทดสอบ | गणितज्ञों के लिए प्रश्न | бърза вдъхновяваща промяна | 한국어 형태소 분절 | ελληνικά αἰγίς | Tiếng Việt đồng tiền | ሰላም ለዓለም 🧑🏽‍💻🇨🇳"
+    },
+    {
+      "label": "代码符号与数字",
+      "text": "std::array<uint64_t,17>{0xDEADC0DE,0b110010100111,123456789012345678901234567890}; for(i=0;i<101;++i){ a[i>>3] ^= ((x<<13) & 0xffff'ffffULL) ?? 0; } /[\\p{L}\\p{Nd}]+(?=::|$)/u; 20261210093017 + 0.0000314159265358979323846; != <= >= => -> :: [] {} && || % # @ ~ ^"
+    }
+  ]
+}

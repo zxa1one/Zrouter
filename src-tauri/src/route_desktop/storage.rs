@@ -12,7 +12,14 @@ pub(super) fn prepare(dir: &Path) -> io::Result<File> {
     let legacy = dir.with_file_name(".cc-route");
     if !is_private_directory(dir)? && is_private_directory(&legacy)? {
         let lock = instance_lock(&legacy)?;
+        // Windows cannot rename a directory with an open child file handle.
+        // The desktop single-instance guard already serializes startup here.
+        #[cfg(windows)]
+        drop(lock);
         fs::rename(&legacy, dir)?;
+        #[cfg(windows)]
+        return instance_lock(dir);
+        #[cfg(not(windows))]
         return Ok(lock);
     }
 
@@ -99,9 +106,8 @@ fn instance_lock(dir: &Path) -> io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
-        // Exclude a second writer while allowing the legacy directory to be renamed.
-        options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        options.share_mode(FILE_SHARE_READ);
     }
     let file = options.open(dir.join("zrouter.lock"))?;
     #[cfg(unix)]

@@ -3,7 +3,7 @@ mod evidence;
 mod probes;
 #[cfg(test)]
 mod tests;
-mod wire;
+pub(crate) mod wire;
 
 use assessment::{BaselineDiff, Conclusion, Distribution, Fingerprint, Metrics, RecheckOutcome, TokenEvidence, TokenRecheck};
 use evidence::{Feature, ResultItem, StreamStats};

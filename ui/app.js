@@ -29,7 +29,8 @@ const presets = {
   lmstudio: { name: "LM Studio", endpoint: "http://127.0.0.1:1234/v1", formats: { claude: "openai_chat", codex: "openai_chat" } },
   gemini: { name: "Gemini", endpoint: "https://generativelanguage.googleapis.com", formats: { claude: "gemini_native", gemini: "gemini_native" } },
 };
-let data, view = "dashboard", scope = "claude", scopeId = "claude", busy = false, refreshing = false;
+const scopeKey = "zrouter-workspace-client";
+let data, view = "dashboard", scope = "claude", scopeId, busy = false, refreshing = false;
 let logs = { rows: [], stats: [], trend: [] };
 let probes = {};
 let filters = { app: "", provider: "", status: 0, page: 0, events: true, days: 7, trend: true };
@@ -142,6 +143,7 @@ async function refresh() {
     ]);
     const asMap = (values) => Object.fromEntries(ids.map((id, index) => [id, values[index]]));
     data = { ...desktop, lines: asMap(lines), overviews: asMap(overviews), queues: asMap(queues) };
+    reconcileScope();
     if (view === requestView && logResult && (view !== "logs" || JSON.stringify(logFilters) === JSON.stringify(filters))) {
       logs = logResult;
       if (view === "dashboard") {
@@ -189,6 +191,26 @@ async function change(task, dialog = false) {
   }
 }
 
+// Only an explicit workspace choice is sticky. Takeover targets are separate.
+function reconcileScope() {
+  let preferred = scopeId;
+  if (!preferred) {
+    try { preferred = localStorage.getItem(scopeKey); } catch {}
+  }
+  const clients = data.clients;
+  const row = clients.find((client) => client.id === preferred)
+    || clients.find((client) => client.attached)
+    || clients.find((client) => data.preferences.selected[client.id])
+    || clients.find((client) => client.primaryId)
+    || clients[0];
+  if (!row || (scopeId === row.id && scope === (row.protocol || row.id))) return;
+  selectScope(row.id);
+  if (view === "logs" && filters.app && filters.app !== scope) {
+    filters = { ...filters, app: scope, provider: "", page: 0 };
+    refreshAgain = true;
+  }
+}
+
 function selectScope(next) {
   const row = data?.clients.find((client) => client.id === next);
   scope = row?.protocol || (apps[next] ? next : "claude");
@@ -197,19 +219,31 @@ function selectScope(next) {
   concealKey();
 }
 
+function highlightScope() {
+  const group = $("scope-wrap");
+  if (group.hidden) return;
+  const current = group.querySelector('[aria-pressed="true"]');
+  if (!current) return;
+  // Reveal an offscreen custom client without scrolling the workspace vertically.
+  if (current.offsetLeft < group.scrollLeft || current.offsetLeft + current.offsetWidth > group.scrollLeft + group.clientWidth) {
+    group.scrollLeft = current.offsetLeft - (group.clientWidth - current.offsetWidth) / 2;
+  }
+  playMotion(current.querySelector(".scope-ring"), [{ opacity: 0 }, { opacity: 1, offset: .25 }, { opacity: 0 }], 1100);
+}
+
 function renderScope() {
   const group = $("scope-wrap");
-  group.hidden = !["dashboard", "routes", "logs"].includes(view);
+  group.hidden = !data || !["dashboard", "routes", "logs"].includes(view);
   if (group.hidden) return;
-  const clients = data?.clients || Object.keys(apps).map((id) => ({ id }));
+  const clients = data.clients;
   const rows = [{id: "", name: "全部"}, ...clients];
-  if (!clients.some((row) => row.id === scopeId)) selectScope(scope);
   const layout = JSON.stringify(rows.map((row) => [row.id, row.name, row.protocol]));
   if (lastScopeLayout !== layout) {
     lastScopeLayout = layout;
     $("scope-items").innerHTML = rows.map((row) => `<button type="button" data-scope-id="${attr(row.id)}"
-      title="${attr(label(row) + (row.protocol ? " · " + apps[row.protocol] + " 协议" : ""))}">${row.id ? clientMark(row) : ""}
-      <span class="scope-copy"><strong>${html(label(row))}</strong>${row.id ? '<small class="scope-status"><i class="scope-dot" aria-hidden="true"></i><span></span></small>' : ""}</span></button>`).join("");
+      title="${attr(label(row) + (row.protocol ? " · " + apps[row.protocol] + " 协议" : "") + (row.id ? " · 自动记住上次查看的客户端" : ""))}">${row.id ? clientMark(row) : ""}
+      <span class="scope-copy"><strong class="truncate">${html(label(row))}</strong>${row.id ? '<small class="scope-status"><i class="scope-dot" aria-hidden="true"></i><span></span></small>' : ""}</span>
+      <span class="scope-ring" aria-hidden="true"></span></button>`).join("");
   }
   for (const button of $("scope-items").children) {
     const id = button.dataset.scopeId;
@@ -226,6 +260,7 @@ function renderScope() {
       status.textContent = count == null ? text : text + " · " + count + " 条线路";
     }
   }
+  if (renderedPage !== view) highlightScope();
 }
 
 function displayMetric(key, node, value, format) {
@@ -422,6 +457,11 @@ function render() {
     const terminal = $("view").querySelector(".terminal");
     const previous = terminal?.scrollTop || 0;
     $("view").innerHTML = output;
+    if (view === "logs") {
+      for (const bar of $("view").querySelectorAll(".quality-bars i")) {
+        bar.style.height = Number(bar.dataset.height) + "%";
+      }
+    }
     const next = $("view").querySelector(".terminal");
     if (next) next.scrollTop = previous;
     companion.refreshSettings();
@@ -665,11 +705,14 @@ function dashboard() {
   const backups = queueIds().filter((id) => id !== primaryId())
     .map((id) => lines.find((line) => line.id === id)).filter(Boolean);
   const picked = data.clients.filter((row) => data.preferences.selected[row.id]).length;
+  const viewing = label(data.clients.find((row) => row.id === scopeId));
   const today = logs.stats.filter((row) => row.app === scope).reduce((totals, row) => ({
     input: totals.input + row.input, cacheRead: totals.cacheRead + row.cacheRead, cacheCreation: totals.cacheCreation + row.cacheCreation,
   }), { input: 0, cacheRead: 0, cacheCreation: 0 });
   return `<section class="card client-panel">
-      <div class="section-head">${sectionTitle("选择接入客户端", "clients")}<span class="client-count">已选 <b>${picked}</b> / ${data.clients.length}</span></div>
+      <div class="section-head">${sectionTitle("启用路由时接管的客户端", "clients")}
+        <span class="client-count"><span class="truncate" title="${attr(viewing)}">当前查看 <b>${html(viewing)}</b></span>已选 ${picked} / ${data.clients.length}</span>
+      </div>
       <div class="client-grid">${data.clients.map(clientTile).join("")}${action("添加新客户端", "new-client", "", { icon: "plus", className: "new-client", disabled: busy })}</div>
     </section>
     <div class="dash-columns">
@@ -741,7 +784,7 @@ function logRows(rows) {
     const tone = row.status >= 400 || row.status === 0 ? "bad"
       : row.status >= 200 && row.status < 300 ? "good" : "warn";
     const result = row.status === 0 ? "连接失败" : `HTTP ${row.status}${row.status === 200 ? " OK" : ""}`;
-    return `<div class="log-line ${row.event === "failover" ? "log-switch" : ""}">
+    return `<div ${row.event==="request"?`role="button" tabindex="0" data-action="packet" data-id="${attr(row.eventId)}" title="查看请求与重放"`:""} class="log-line ${row.event === "failover" ? "log-switch" : ""}">
       <span class="log-time">[${html(timeLabel(row.time * 1000))}]</span>
       <span class="log-message">${type ? `<span class="log-event">${type}</span>` : ""}
       <span class="log-client">${html(apps[row.app] || row.app)}</span><span class="log-arrow"> → </span>
@@ -793,6 +836,89 @@ function usageTrend(days) {
   </figure>`;
 }
 
+function qualityPanel(){
+  const savings=logs.savings || {};
+  const amount=key=>savings[key]==null?"暂无可比数据":`${savings[key]<0?"多花":"节省"} $${Math.abs(savings[key]).toFixed(5)} · ${savings[key+"Count"]} 次`;
+  const groups=new Map();
+  for(const row of logs.quality || []){
+    const k=JSON.stringify([row.app,row.id]);
+    if(!groups.has(k)) groups.set(k,Array(24).fill(null));
+    groups.get(k)[23-row.hour]=row;
+  }
+  const lines=[...groups.values()].map(hours=>{
+    const rows=hours.filter(Boolean), {app,id}=rows[0];
+    const name=data.lines[app]?.find(l=>l.id===id)?.name||id;
+    const sum=key=>rows.reduce((s,r)=>s+r[key],0);
+    const n=sum("count"), percent=100*sum("ok")/n;
+    const total=rows.reduce((s,r)=>s+r.ms*r.count,0);
+    const last=hours[23], prev=last && n-last.count;
+    const slower=prev>=3 && last.count>=3 && last.ms>2*(total-last.ms*last.count)/prev;
+    const warning=n>=3 && percent<90?"成功率低于 90%":slower?"最近一小时耗时翻倍":"";
+    const max=Math.max(1,...rows.map(r=>r.ms));
+    return `<div class="quality-row"><div><strong>${html(apps[app])} · ${html(name)}</strong> ${warning?pill(warning,"warn"):""}
+    <br><small>${percent.toFixed(1)}% 成功 · ${n} 次 · 平均 ${Math.round(total/n)} ms · 429 × ${sum("limited")} · 5xx × ${sum("errors")}</small></div>
+    <div class="quality-bars">${hours.map((r,i)=>`<i title="${24-i}–${23-i} 小时前 · ${r?`${Math.round(r.ms)} ms · 成功 ${r.ok}/${r.count}`:"无请求"}" class="${!r?"idle":r.ok<r.count?"failed":"normal"}" data-height="${r?Math.max(8,100*r.ms/max):4}"></i>`).join("")}</div></div>`;
+  });
+  return `<div class="insights"><div class="cluster"><strong>缓存净额 · ${amount("cache")}</strong><strong>模型分流 · ${amount("split")}</strong></div>
+  <small>按所选周期估算，缓存扣除写入溢价，分流按相同用量对比主线价格。仅计有用量和价格的新记录。</small>
+  <h3>近 24 小时线路质量</h3><small>按最终请求统计，含全部状态码。右侧为每小时平均耗时，最右为最近一小时，琥珀色表示有失败。</small>
+  ${lines.join("")||"<p>暂无请求样本</p>"}</div>`;
+}
+
+async function showPacket(id){
+  const row=logs.rows.find(r=>r.eventId===id);
+  if(!row)return;
+  const args={id,app:row.app,provider:row.providerId};
+  const packet=await invoke("z_packet",args);
+  const routes=(data.lines[row.app]||[]).filter(l=>l.id!==row.providerId);
+  const summary=`<p>${html(row.name)} · HTTP ${row.status} · 总耗时 ${row.latency} ms · TTFT ${row.firstTokenMs??"—"} ms</p>`;
+  if(!packet)return openDialog("请求详情",summary+"<p>无可用报文。抓包可能已关闭，或报文已过期、超出大小限制。</p>",null,"完成");
+  const pretty=s=>{try{return JSON.stringify(JSON.parse(s),null,2)}catch{return s}};
+  openDialog("请求详情 · 已过滤常见凭据",summary+`<small>POST ${html(packet.url)}</small>
+    <button type="button" id="packet-copy">复制脱敏 cURL</button>
+    ${["incoming","outgoing","response"].map((k,i)=>`<details ${i===0?"open":""}><summary>${["原始请求","转换后请求","上游响应"+(packet.truncated?"（已截断）":"")][i]}</summary><pre>${html(pretty(packet[k]))}</pre></details>`).join("")}
+    <div class="fields"><label>重放到另一条线路<select id="packet-target"><option value="">请选择线路</option>${routes.map(l=>`<option value="${attr(l.id)}">${html(l.name)}</option>`).join("")}</select></label>
+    <label>指定模型<input id="packet-model" list="packet-list" placeholder="输入或选择模型"><datalist id="packet-list"></datalist></label></div>
+    <small>重放将向指定上游发送上方原始请求中的内容，可能包含私人代码并产生费用，请先核对。</small>
+    <button class="primary" type="button" disabled id="packet-send">确认重放一次</button><pre aria-live="polite" id="packet-result"></pre>`,null,"完成","packet");
+  const target=$("packet-target"),model=$("packet-model"),send=$("packet-send"),result=$("packet-result");
+  const valid=()=>send.disabled=!target.value||!model.value.trim();
+  target.onchange=()=>{
+    const line=routes.find(l=>l.id===target.value);
+    $("packet-list").innerHTML=[...new Set([line?.model,...(line?.models||[]).map(m=>m.model)])].filter(Boolean).map(m=>`<option value="${attr(m)}"></option>`).join("");
+    model.value="";
+    valid();
+  };
+  model.oninput=valid;
+  $("packet-copy").onclick=async()=>{
+    const quote=s=>"'"+s.replaceAll("'","'\\''")+"'";
+    try{
+      await navigator.clipboard.writeText(`curl -X POST --url ${quote(packet.url)} -H 'Content-Type: application/json' --data-raw ${quote(packet.outgoing)}`);
+      result.textContent="已复制，未包含鉴权头";
+    }catch{result.textContent="剪贴板不可用"}
+  };
+  send.onclick=async()=>{
+    send.disabled=target.disabled=model.disabled=true;
+    result.textContent="正在重放…";
+    try{
+      const reply=await invoke("z_replay",{...args,target:target.value,model:model.value.trim()});
+      result.textContent=`HTTP ${reply.status}${reply.truncated?" · 已截断":""}\n${pretty(reply.text)}`;
+    }catch(e){result.textContent=String(e)}
+    finally{target.disabled=model.disabled=false;valid()}
+  };
+}
+
+let captureLimit=200;
+invoke("z_capture_limit",{limit:null}).then(n=>{if(Number.isInteger(n)) captureLimit=n}).catch(notice);
+$("view").addEventListener("keydown",event=>{
+  if(event.target.matches('[data-action="packet"]') && ["Enter"," "].includes(event.key)){event.preventDefault();event.target.click()}
+});
+$("view").addEventListener("change",async event=>{
+  if(event.target.id!=="capture-limit")return;
+  try{captureLimit=await invoke("z_capture_limit",{limit:Number(event.target.value)});toast("抓包设置已更新")}
+  catch(error){event.target.value=captureLimit;notice(error)}
+});
+
 function logsView() {
   const totals = Object.fromEntries(["count", "success", "switches", "tokens", "input", "output", "cacheRead", "cacheCreation", "reasoning", "cost", "unpriced", "missingUsage"].map(
     (metric) => [metric, logs.stats.reduce((sum, row) => sum + (row[metric] || 0), 0)],
@@ -828,6 +954,7 @@ function logsView() {
       ${totals.missingUsage ? `${countLabel(totals.missingUsage)} 条成功请求未提供可计量用量。` : ""}
     </div>` : ""}
     ${usageTrend(logs.trend)}
+    ${qualityPanel()}
     ${logs.stats.length ? `<div class="table-wrap"><table class="usage-table"><thead><tr><th>客户端</th><th>线路</th><th>请求</th><th>成功率</th><th>平均延迟</th><th>转移</th><th>Tokens</th><th>缓存命中</th><th>费用</th></tr></thead>
       <tbody>${logs.stats.map((row) => `<tr><td>${html(apps[row.app] || row.app)}</td><td>${html(row.name)}</td><td>${countLabel(row.count)}</td><td>${pct(row.success, row.count)}</td><td>${ms(row.latency, row.count)}</td><td>${row.switches}</td><td>${countLabel(row.tokens)}</td><td>${cacheHit(row)}</td><td>${html(usdLabel(row.cost))}</td></tr>`).join("")}</tbody>
     </table></div>` : ""}
@@ -855,6 +982,7 @@ function settingsView() {
     <label>主线路探活间隔（秒）<input type="number" name="probeInterval" min="5" max="3600" required value="${prefs.probeInterval}"></label>
     <label class="full">故障转移状态码<input name="failoverStatuses" value="${prefs.failoverStatuses.join(", ")}" placeholder="429, 500, 502, 503, 504"></label>
     <label class="switch toggle full"><input name="failoverTimeout" type="checkbox" role="switch" ${checked(prefs.failoverTimeout)}>请求超时触发故障转移</label>
+    <label class="full">请求抓包 · 仅保留在内存中（可能含代码和对话）<select id="capture-limit">${[0,20,50,100,200].map(n=>`<option value="${n}" ${selected(captureLimit,n)}>${n?"最近 "+n+" 条":"关闭并清空"}</option>`).join("")}</select></label>
     <h2 class="full">安全限额保护</h2>
     <label>单日消费上限（USD）<input type="number" name="dailyUsd" min="0.000001" max="1000000" step="0.000001" placeholder="留空关闭" value="${attr(data.budget?.limits.dailyUsd)}"></label>
     <label>每 60 秒请求上限<input type="number" name="requestsPerMinute" min="1" max="100000" placeholder="留空关闭" value="${attr(data.budget?.limits.requestsPerMinute)}"></label>
@@ -1165,7 +1293,10 @@ $("scope-items").addEventListener("click", (event) => {
   const button = event.target.closest("[data-scope-id]");
   if (!button) return;
   const id = button.dataset.scopeId;
-  if (id) selectScope(id);
+  if (id) {
+    selectScope(id);
+    try { localStorage.setItem(scopeKey, scopeId); } catch {}
+  }
   if (view === "logs" && (filters.app !== (id ? scope : "") || filters.provider || filters.page)) {
     filters = { ...filters, app: id ? scope : "", provider: "", page: 0 };
     refresh().catch(notice);
@@ -1319,6 +1450,7 @@ $("view").addEventListener("click", (event) => {
   const queue = queueIds().filter((value) => value !== primaryId());
   const previous = queue.indexOf(id);
   switch (name) {
+    case "packet": showPacket(id).catch(notice); break;
     case "resume-takeover": change(() => invoke("z_resume_takeover")); break;
     case "recover-takeover": change(() => invoke("route_stop")); break;
     case "cc-import": openCcImport(); break;
@@ -1404,6 +1536,9 @@ if (window.__TAURI__) {
   companion.load();
   invoke("route_startup_error").then((error) => { if (error) notice(`上次接管恢复待处理：${error}`); }).catch(notice);
   window.__TAURI__.event.listen("zrouter-budget", () => refresh().catch(notice)).catch(notice);
+  window.__TAURI__.event.listen("zrouter-main-visible", ({ payload }) => {
+    if (payload) highlightScope();
+  }).catch(notice);
   invoke("z_listen_conflict").then((address) => { if (address) showPortConflict(address, false); }).catch(notice);
   window.__TAURI__.event.listen("zrouter-enable-error", ({ payload }) => presentEnableError(payload)).catch(notice);
   window.__TAURI__.event.listen("zrouter-error", ({ payload }) => notice(payload)).catch(notice);

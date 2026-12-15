@@ -143,6 +143,7 @@ impl RequestContext {
             .map_err(|e| ProxyError::DatabaseError(e.to_string()))?;
 
         let app = app_type.clone();
+        let stack = crate::route_desktop::diagnostics::replay_target(&app_type).or(stack);
         let needs_route = stack.is_none();
         let check_stack = needs_route && app_config.auto_failover_enabled;
         let original_model = model_from_uri

@@ -767,8 +767,17 @@ pub(super) fn traffic(db: &Database) -> Result<Traffic, crate::AppError> {
 
 pub(super) fn init(db: &Database) -> Result<(), String> {
     super::budget::init(db)?;
+    super::diagnostics::configure(
+        db.get_setting("zrouter.capture_limit")?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(200),
+    );
     let conn = crate::database::lock_conn!(db.conn);
     conn.execute_batch("
+        CREATE TABLE IF NOT EXISTS zrouter_savings (
+            request_id TEXT PRIMARY KEY REFERENCES proxy_request_logs(request_id) ON DELETE CASCADE,
+            cache REAL, split REAL
+        );
         CREATE TABLE IF NOT EXISTS zrouter_events (
             seq INTEGER PRIMARY KEY, created_at INTEGER NOT NULL, app_type TEXT NOT NULL,
             provider_id TEXT NOT NULL, provider_name TEXT NOT NULL, format TEXT NOT NULL,
@@ -936,7 +945,36 @@ pub(super) fn query_logs(db: &Database, f: Filters) -> Result<Value, String> {
     } else {
         Vec::new()
     };
-    Ok(json!({"rows":rows, "stats":stats, "trend":trend}))
+    let mut quality = Vec::new();
+    let mut savings = Value::Null;
+    if f.trend {
+        savings = conn
+            .query_row(
+                "SELECT sum(s.cache),sum(s.split),count(s.cache),count(s.split)
+            FROM zrouter_savings s JOIN proxy_request_logs p USING(request_id)
+            WHERE p.created_at>=?1 AND (?2='' OR p.app_type=?2) AND (?3='' OR p.provider_id=?3)
+            AND (?4=0 OR p.status_code=?4) AND p.status_code BETWEEN 200 AND 299",
+                params![start, f.app, f.provider, f.status],
+                |r| {
+                    Ok(json!({
+                        "cache":r.get::<_,Option<f64>>(0)?, "split":r.get::<_,Option<f64>>(1)?,
+                        "cacheCount":r.get::<_,i64>(2)?, "splitCount":r.get::<_,i64>(3)?
+                    }))
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let mut q = conn.prepare("SELECT app_type,provider_id,(unixepoch()-created_at)/3600,
+                count(*),sum(status_code BETWEEN 200 AND 299),avg(latency_ms),sum(status_code=429),sum(status_code>=500)
+            FROM proxy_request_logs WHERE created_at>unixepoch()-86400 AND created_at<=unixepoch()
+            AND coalesce(data_source,'proxy')='proxy' AND (?1='' OR app_type=?1) AND (?2='' OR provider_id=?2)
+            GROUP BY 1,2,3 ORDER BY 1,2,3 DESC").map_err(|e|e.to_string())?;
+        quality = q.query_map(params![f.app,f.provider], |r| Ok(json!({
+            "app":r.get::<_,String>(0)?, "id":r.get::<_,String>(1)?, "hour":r.get::<_,i64>(2)?,
+            "count":r.get::<_,i64>(3)?, "ok":r.get::<_,i64>(4)?, "ms":r.get::<_,f64>(5)?,
+            "limited":r.get::<_,i64>(6)?, "errors":r.get::<_,i64>(7)?
+        }))).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+    }
+    Ok(json!({"rows":rows, "stats":stats, "trend":trend,"quality":quality,"savings":savings}))
 }
 
 #[tauri::command]
@@ -955,6 +993,9 @@ pub(super) fn clear_logs(db: &Database) -> Result<(), String> {
         [],
     )
     .map_err(|error| error.to_string())?;
+    tx.execute("DELETE FROM zrouter_savings", [])
+        .map_err(|e| e.to_string())?;
+    super::diagnostics::clear();
     tx.execute("DELETE FROM zrouter_events", [])
         .map_err(|error| error.to_string())?;
     tx.commit().map_err(|error| error.to_string())

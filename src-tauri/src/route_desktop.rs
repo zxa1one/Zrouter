@@ -1,5 +1,6 @@
 mod authenticity;
 mod backup;
+pub(crate) mod diagnostics;
 pub(crate) mod balance;
 pub(crate) mod billing;
 pub(crate) mod budget;
@@ -779,6 +780,9 @@ pub fn run() {
             authenticity::z_stop_authenticity,
             authenticity::z_export_authenticity,
             z_logs,
+            diagnostics::z_packet,
+            diagnostics::z_replay,
+            diagnostics::z_capture_limit,
             z_clear_logs,
             z_delete_line,
             z_export_csv,

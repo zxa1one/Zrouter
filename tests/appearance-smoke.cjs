@@ -34,12 +34,12 @@ function fixture() {
     calls.push([name,args]);
     switch (name) {
       case "z_desktop": return {
-        version:"1.0.0", clients, preferences:{ selected:{ claude:true }, retries:3, failoverStatuses:[503,429], tray:true },
+        version:"1.1.0", clients, preferences:{ selected:{ claude:true }, retries:3, failoverStatuses:[503,429], tray:true },
         probes: request ? {} : {"claude/main":{outcome:"failed", status:403, requestUrl:lines[0].endpoint + "/chat/completions", error:"Fixture: stream required"}},
         traffic: request ? {latest:metrics, lines:{"claude/main":{metrics, lastSuccessAt:new Date().toISOString()}}} : {lines:{}},
       };
       case "route_overview": return { status, config:{ listenAddress:"127.0.0.1", listenPort:15722 }, failover:true };
-      case "route_lines": return args.app === "claude" ? lines : [];
+      case "route_lines": return args.app === "claude" ? (request?[...lines,{...lines[0],id:"second",name:"备用"}]:lines) : [];
       case "get_failover_queue": case "z_authenticity_baselines": return [];
       case "z_run_authenticity": return {
         conclusion:{verdict:"gateway", title:"底模特征吻合 · 疑似伪官/逆向网关", inferredLabel:"OpenAI 家族", tier:"档位相容", reason:"测试样本", candidates:[]},
@@ -56,7 +56,9 @@ function fixture() {
       }
       case "z_companion_options": return profiles[args.profile] = { ...profiles[args.profile], ...args };
       case "z_main_is_visible": return true;
-      case "z_logs": return { stats, trend:[], rows:request ? [{
+      case "z_packet": return {url:"https://mock.invalid",incoming:'{"prompt":"ping"}',outgoing:"{}",response:"ok"};
+      case "z_replay": return {status:200,text:"test replay"};
+      case "z_logs": return { stats, trend:[], savings:{cache:0.005,cacheCount:2}, quality:[{app:"claude",id:"main",hour:0,count:10,ok:6,limited:2,errors:2,ms:500}], rows:request ? [{
         eventId:String(request), event:"request", app:"claude", providerId:"main", name:lines[0].name,
         status:200, time:Math.floor(Date.now()/1000), latency:145, firstTokenMs:45, output:5, format:"openai_chat", cost:"0"
       }] : [] };
@@ -66,7 +68,7 @@ function fixture() {
       default: return null;
     }
   }
-  window.test = { events, calls, addRequest:()=>{ request += 1; }, paused:()=>paused };
+  window.test = { events, calls, clients, addRequest:()=>{ request += 1; }, paused:()=>paused };
   Object.defineProperties(HTMLMediaElement.prototype, {
     paused: {get:()=>paused},
     src: {get(){return this.dataset.fixtureMedia || "";}, set(value){this.dataset.fixtureMedia=value;}},
@@ -80,7 +82,12 @@ function fixture() {
   HTMLMediaElement.prototype.load = function () {};
   window.__TAURI__ = {
     core:{ invoke, convertFileSrc:(asset)=>asset, Channel:class {} },
-    event:{ listen:async (name,callback)=>{ events.set(name, callback); return ()=>events.delete(name); } },
+    event:{ listen:async (name, callback) => {
+      if (!events.has(name)) events.set(name, new Set());
+      const listeners = events.get(name);
+      listeners.add(callback);
+      return () => listeners.delete(callback);
+    } },
   };
 }
 async function cdp(url) {
@@ -224,9 +231,49 @@ const server = http.createServer(async (req,res) => {
       const shot = await browser.send("Page.captureScreenshot",{format:"png"});
       await writeFile(path.join(process.env.ZROUTER_SMOKE_SCREENSHOTS,name+".png"),Buffer.from(shot.data,"base64"));
     }
-    await menu.evalJS('test.events.get("zrouter-panel-visible")({payload:true})');
+    await menu.evalJS('test.events.get("zrouter-panel-visible").forEach(callback => callback({payload:true}))');
     await until(()=>menu.evalJS('document.querySelector("#requests").textContent === "8"'));
     await main.send("Page.bringToFront");
+    async function checkDragTargets() {
+      const targets = await main.evalJS(`(() => {
+        const center = selector => {
+          const rect = document.querySelector(selector).getBoundingClientRect();
+          return [rect.x + rect.width/2, rect.y + rect.height/2];
+        };
+        const points = [[innerWidth / 2, 9], center(".brand strong"), [6, 300],
+          [innerWidth - 11, 300], center("#engine-speed"), [innerWidth / 2, innerHeight - 6],
+          center("[data-theme-choice=dark]"), center("#enable"), center("[data-scope-id=codex]"),
+          center("nav button"), center(".client-tile")];
+        return points.map(([x,y]) => document.elementFromPoint(x,y).dataset.tauriDragRegion === "");
+      })()`);
+      assert.deepEqual(targets, [true,true,true,true,true,true,false,false,false,false,false]);
+    }
+    await checkDragTargets();
+    const currentClient = () => main.evalJS('document.querySelector("#scope-items [aria-pressed=true]")?.dataset.scopeId');
+    async function reloadClient(expected) {
+      await main.evalJS("window.beforeReload = true");
+      await main.send("Page.reload");
+      await until(() => main.evalJS('!window.beforeReload && Boolean(document.querySelector(".client-panel"))'));
+      assert.equal(await currentClient(), expected);
+    }
+    await click('[data-scope-id=codex]');
+    await navigate("routes");
+    assert.equal(await currentClient(), "codex");
+    await navigate("dashboard");
+    assert(await main.evalJS('document.querySelector(".client-count").textContent.includes("当前查看 Codex CLI")'));
+    assert(await main.evalJS('!test.calls.some(([name]) => name === "z_select")'));
+    await reloadClient("codex");
+    assert(await main.evalJS('document.querySelector("[data-scope-id=codex] .scope-ring").getAnimations().length > 0'));
+    assert(await main.evalJS('document.querySelector("[data-select=claude]").checked && !document.querySelector("[data-select=codex]").checked'));
+    await navigate("logs");
+    await main.evalJS('document.querySelector(\'[data-scope-id=""]\').click()');
+    await reloadClient("codex");
+    await main.evalJS('document.querySelector("[data-scope-id=custom-demo]").click()');
+    await reloadClient("custom-demo");
+    await main.evalJS('test.clients.pop(); refresh()');
+    assert.equal(await currentClient(), "claude");
+    await reloadClient("custom-demo");
+    await click('[data-scope-id=claude]');
     assert.equal(await main.evalJS('document.querySelectorAll("#theme-control button[data-tauri-drag-region=false]").length'),3);
     await select("dark");
     for (const theme of ["light","dark"]) {
@@ -243,11 +290,15 @@ const server = http.createServer(async (req,res) => {
         if (theme === "dark") assert(!styles.some(s=>/rgb\(25[0-5], 25[0-5], 2[3-5][0-9]\)/.test(s)),view+":"+styles);
         if (theme === "dark") {
           if (view === "authenticity") {
+            assert.equal(await main.evalJS('document.querySelector("[name=line]").value'),"");
+            await main.evalJS('(()=>{const s=document.querySelector("[name=line]");s.selectedIndex=1;s.dispatchEvent(new Event("change",{bubbles:true}));const r=document.querySelector("[name=rounds]");r.value="3";r.dispatchEvent(new Event("change",{bubbles:true}))})()');
             await main.evalJS('document.querySelector(".auth-advanced").open = true');
             assert.equal(await main.evalJS('document.querySelector("[name=cooldownMs]").valueAsNumber'),1200);
             await main.evalJS('document.querySelector("[name=cooldownMs]").value = 1500');
             await main.evalJS('document.querySelector(".auth-task button[type=submit]").click()');
             await until(()=>main.evalJS('Boolean(document.querySelector(".auth-models"))'));
+            assert.equal(await main.evalJS('new Set(test.calls.filter(([n])=>n==="z_run_authenticity").map(c=>c[1].options.runId)).size'),3);
+            assert.equal(await main.evalJS('document.querySelectorAll(".history-list>div").length'),3);
             assert.equal(await main.evalJS('window.test.calls.find(([name]) => name === "z_run_authenticity")[1].options.cooldownMs'),1500);
             assert.equal(await main.evalJS('document.querySelector(".auth-verdict").dataset.mood'),"warn");
             assert(await main.evalJS('document.querySelector(".auth-verdict").textContent.includes("上游忽略 max_output_tokens")'));
@@ -294,10 +345,11 @@ const server = http.createServer(async (req,res) => {
     await main.evalJS('document.querySelector("[data-scope-id=custom-demo]").click()');
     assert(await main.evalJS('document.querySelector("[data-scope-id=custom-demo]").getAttribute("aria-pressed") === "true" && document.querySelector("#view").textContent.includes("Codex CLI")'));
     await navigate("logs");
+    await until(()=>main.evalJS('document.querySelector(".insights")?.textContent.includes("成功率低于 90%") && document.querySelector(".insights").textContent.includes("0.00500")'));
     await main.evalJS('document.querySelector("[data-scope-id=custom-demo]").click()');
     await until(()=>main.evalJS('test.calls.some(([name,args])=>name==="z_logs" && args.filters.app==="codex")'));
     await navigate("dashboard");
-    assert(await main.evalJS('document.querySelector(".client-panel h2").textContent === "选择接入客户端" && document.querySelectorAll(".client-grid .client-tile").length === 4 && document.querySelector(".client-grid [data-select=claude]").checked && document.querySelector(".client-grid .client-tile.active .pill").textContent === "已路由接管"'));
+    assert(await main.evalJS('document.querySelector(".client-panel h2").textContent === "启用路由时接管的客户端" && document.querySelectorAll(".client-grid .client-tile").length === 4 && document.querySelector(".client-grid [data-select=claude]").checked && document.querySelector(".client-grid .client-tile.active .pill").textContent === "已路由接管"'));
     assert(await main.evalJS('document.querySelector(".scope-bar button:not([hidden])").offsetHeight === 44 && document.querySelector(".scope-bar .client-mark img").offsetWidth === 20 && document.querySelector(".scope-status").textContent.includes("已接管")'));
     await click('[data-scope-id=claude]');
     assert(await main.evalJS('document.querySelector(".probe-error").title.includes("HTTP 403") && document.querySelector(".probe-error").title.includes("stream required")'));
@@ -309,9 +361,23 @@ const server = http.createServer(async (req,res) => {
     await main.evalJS('test.addRequest(); refresh()');
     await until(()=>main.evalJS('document.querySelector("#global-status.traffic-pulse") !== null'));
     await until(()=>main.evalJS('document.querySelector("[data-generation]").textContent === "74.5 tok/s" && document.querySelector("[data-ttft]").textContent === "4162 ms" && document.querySelector("[data-latency]").textContent === "16000 ms"'));
+    await main.evalJS('document.querySelector("[data-action=packet]").click()');
+    await until(()=>main.evalJS('!!document.querySelector("#packet-target")'));
+    assert(await main.evalJS('!document.querySelector("#packet-target").value && document.querySelector("#packet-send").disabled'));
+    await main.evalJS('(()=>{let t=document.querySelector("#packet-target");t.value="second";t.onchange()})()');
+    assert(await main.evalJS('!document.querySelector("#packet-model").value && document.querySelector("#packet-send").disabled'));
+    await main.evalJS('(()=>{let m=document.querySelector("#packet-model");m.value="my-model";m.oninput();document.querySelector("#packet-send").click()})()');
+    await until(()=>main.evalJS('document.querySelector("#packet-result").textContent.includes("test replay")'));
+    assert(await main.evalJS('test.calls.some(([n,a])=>n==="z_replay" && a.target==="second" && a.model==="my-model")'));
+    await main.evalJS('document.querySelector("#submit-dialog").click()');
+    await wait(300);
     assert(await main.evalJS('document.querySelector(".line-tag").title.includes("Enterprise")'));
     await main.send("Emulation.setDeviceMetricsOverride",{width:880,height:650,deviceScaleFactor:1,mobile:false});
     await wait(350);
+    await checkDragTargets();
+    await main.evalJS('notice("测试通知")');
+    assert(await main.evalJS('document.querySelector("#notice").getBoundingClientRect().top > document.querySelector("#scope-wrap").getBoundingClientRect().bottom'));
+    await main.evalJS('notice("")');
     assert(await main.evalJS('document.documentElement.scrollWidth <= 880 && document.querySelector(".line-tag").clientWidth > 100'));
     assert(await main.evalJS('document.querySelector("#scope-wrap").getBoundingClientRect().bottom < document.querySelector("#view .card").getBoundingClientRect().top'));
     await screen(main,"dark-compact");
@@ -323,9 +389,9 @@ const server = http.createServer(async (req,res) => {
     await select("light");
     await main.evalJS('document.querySelector("[data-companion-kind=video]").click()');
     await until(()=>main.evalJS('!test.paused() && !document.hidden'));
-    await main.evalJS('test.events.get("zrouter-main-visible")({payload:false})');
+    await main.evalJS('test.events.get("zrouter-main-visible").forEach(callback => callback({payload:false}))');
     assert(await main.evalJS('test.paused()'));
-    await main.evalJS('test.events.get("zrouter-main-visible")({payload:true})');
+    await main.evalJS('test.events.get("zrouter-main-visible").forEach(callback => callback({payload:true}))');
     assert(await main.evalJS('!test.paused()'));
     await main.evalJS('document.querySelector("#companion-looping").click()');
     await until(()=>main.evalJS('test.calls.some(([name,args])=>name==="z_companion_options" && args.profile==="light" && !args.looping)'));
@@ -349,7 +415,7 @@ const server = http.createServer(async (req,res) => {
     assert.equal(await main.evalJS('document.querySelector("#theme-control [aria-pressed=true]").getAttribute("aria-label")'),"深蓝暗夜");
     assert.deepEqual(main.errors,[]);
     assert.deepEqual(menu.errors,[]);
-    console.log("Appearance smoke passed: client hover geometry and fades on both routing pages, theme color transitions and reduced motion, six pages in both themes, menu sync, health, metrics, and companion visibility.");
+    console.log("Appearance smoke passed: client selection persistence and fallback, drag regions, routing pages, six pages in both themes, reduced motion, menu sync, health, metrics and companion visibility.");
   } finally {
     sessions.forEach(session=>session.close());
     const done = once(browserProcess,"exit");

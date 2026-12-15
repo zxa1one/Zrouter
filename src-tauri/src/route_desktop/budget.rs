@@ -357,7 +357,7 @@ pub(crate) async fn enforce(
         })
         .await;
     match admission {
-        Ok(None) => next.run(request).await,
+        Ok(None) => super::diagnostics::observe(request, next).await,
         Ok(Some((block, notify))) => {
             if notify {
                 if let Some(handle) = &state.app_handle {

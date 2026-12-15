@@ -16,9 +16,51 @@ function createModelAuthenticity({ invoke, notice, openDialog, render, apps, for
   const state = {
     lines: [], selected: "", protocol: "", defaultModel: "", declared: "", requestModel: "",
     baselines: [], baselineId: "", active: null, stopping: false, busy: false,
-    report: null, logs: [], tab: "live", error: "", cooldownMs: "1200",
+    report: null, logs: [], tab: "live", error: "", rounds: 1, cooldownMs: "1200",
   };
   let mounted;
+  const storageKey = "zrouter.auth.history.v3";
+  let history = [];
+  try {
+    const saved=JSON.parse(localStorage.getItem(storageKey));
+    if(Array.isArray(saved)) history=saved.filter(r=>r && Array.isArray(r.vector)).slice(0,50);
+  } catch {}
+  function saveHistory(){
+    try {localStorage.setItem(storageKey,JSON.stringify(history))}
+    catch {notice("无法保存鉴真历史，仅本次会话可见")}
+  }
+  function remember(report,options,batch,round){
+    const {target,token,ability,conclusion,baselineDiff}=report;
+    const scored=ability.filter(a=>typeof a.passed==="boolean");
+    history.unshift({batch,round,time:new Date().toLocaleString(),line:target.line,
+      key:JSON.stringify([options.app,options.providerId,options.declaredModel,options.requestModel,target.wire]),
+      app:options.app,model:options.declaredModel,request:options.requestModel,wire:target.wire,
+      vector:token.groups.map(g=>g.delta),title:conclusion.title,verdict:conclusion.verdict,
+      score:scored.length?scored.filter(a=>a.passed).length+"/"+scored.length:"—",
+      reference:baselineDiff?.name,similarity:baselineDiff?.similarityPercent});
+    history.length=Math.min(50,history.length);
+    saveHistory();
+  }
+  function drawHistory(root){
+    const node=root.querySelector(".auth-history");
+    const stamp=JSON.stringify([history[0]?.batch,history.length,history[0]?.round]);
+    if(node.dataset.stamp===stamp)return;
+    node.dataset.stamp=stamp;
+    const recent=history.filter(r=>r.batch===history[0]?.batch);
+    const changed=new Set(recent.map(r=>r.verdict)).size>1;
+    node.innerHTML='<div class="section-head">'+sectionTitle("鉴真历史 · 本机最近 50 轮","authenticity")+
+      '<button type="button">清空历史</button></div><p class="auth-help">'+
+      (recent.length?'最近一批已完成 '+recent.length+' 轮 · '+(changed?'各轮结论有差异，请复核':'同一结论 '+recent.length+' 次')+' · 上方详情和导出仅对应最近一次报告。':'每轮独立出题，仅保存摘要。')+
+      '</p><div class="history-list">'+history.map((r,i)=>{
+        const prev=history.slice(i+1).find(h=>h.key===r.key);
+        const delta=prev?r.vector.map((n,j)=>n==null||prev.vector[j]==null?"—":tokenSign(n-prev.vector[j])).join(", "):"";
+        return '<div><strong>'+html([apps[r.app],r.line,r.model,r.request!==r.model?r.request:null,r.wire].filter(Boolean).join(" · "))+
+          '</strong> '+pill(r.title,moods[r.verdict])+'<br><small>'+html(r.time+' · 第 '+r.round+' 轮 · 能力子项 '+r.score+' · 指纹 ['+r.vector.map(number).join(", ")+']'+
+          (prev?' · 较上次同配置 ['+delta+'] · 上次能力 '+prev.score:"")+(r.reference?' · '+r.reference+' '+number(r.similarity)+'%':""))+'</small></div>';
+      }).join("")+'</div>';
+    node.querySelector("button").onclick=()=>{history=[];saveHistory();drawHistory(root)};
+  }
+
 
   function layout() {
     return [
@@ -36,6 +78,7 @@ function createModelAuthenticity({ invoke, notice, openDialog, render, apps, for
       '<label>请求模型<input name="requestModel" maxlength="200" placeholder="留空使用线路模型" title="直连时发送的模型 ID，可填写中转别名"></label>',
       '<label>比对基准<select name="baseline"></select></label>',
       '</div>',
+      '<label>随机盲测<select name="rounds"><option value="1">1 轮</option><option value="3">3 轮</option><option value="5">5 轮</option></select></label>',
       '<details class="auth-raw auth-advanced"><summary>高级选项</summary>',
       '<label>探针间隔（ms）<input type="number" name="cooldownMs" min="0" max="10000" step="1" placeholder="1200"></label>',
       '<small class="auth-help">限流后原线路最多重试两次，等待 3 秒、6 秒，并遵循所设探针间隔。</small></details>',
@@ -48,6 +91,7 @@ function createModelAuthenticity({ invoke, notice, openDialog, render, apps, for
       '<p id="auth-progress-message" role="status"></p><button type="button" data-auth-action="stop">停止鉴真</button></div>',
       '<p class="auth-error bad" role="alert" hidden></p></form></section>',
       '<div class="auth-evidence"></div>',
+      '<section class="card auth-history"></section>',
       '<section class="card auth-terminal-card">',
       '<div class="section-head">', sectionTitle("取证终端", "terminal"), '<small>协议报文已脱敏</small></div>',
       '<div class="auth-console">',
@@ -88,6 +132,7 @@ function createModelAuthenticity({ invoke, notice, openDialog, render, apps, for
       form.elements.requestModel.value = state.requestModel;
       form.elements.protocol.value = state.protocol;
       form.elements.cooldownMs.value = state.cooldownMs;
+      form.elements.rounds.value = state.rounds;
       mountForm(root, form);
     }
 
@@ -95,7 +140,7 @@ function createModelAuthenticity({ invoke, notice, openDialog, render, apps, for
     state.lines = Object.keys(apps).flatMap((app) => (groups[app] || []).map((line) => ({ app, line, key: app + ":" + line.id })));
     let current = state.lines.find((row) => row.key === state.selected);
     if (!state.active && !current) {
-      current = state.lines.find((row) => row.app === scope) || state.lines[0];
+      current = null;
       const key = current?.key || "";
       if (key !== state.selected) setRoute(key);
     }
@@ -107,7 +152,7 @@ function createModelAuthenticity({ invoke, notice, openDialog, render, apps, for
         state.defaultModel = model;
       }
     }
-    const options = state.lines.map((item) =>
+    const options = '<option value="">手动选择待测线路</option>' + state.lines.map((item) =>
       '<option value="' + attr(item.key) + '">' + html(routeLabel(item)) + '</option>').join("");
     const select = form.elements.line;
     if (select.dataset.options !== options) {
@@ -117,14 +162,15 @@ function createModelAuthenticity({ invoke, notice, openDialog, render, apps, for
     if (select.value !== state.selected) select.value = state.selected;
     const baselineSelect = form.elements.baseline;
     const baselineOptions = '<option value="">内置家族特征库</option>' + state.baselines.map((item) =>
-      '<option value="' + attr(item.id) + '">' + html(item.name) + '</option>').join("");
+      '<option value="' + attr(item.id) + '">' + html([item.name,item.model,item.recordedAt?.slice(0,10)].filter(Boolean).join(" · ")) + '</option>').join("");
     if (baselineOptions !== baselineSelect.dataset.options) {
       baselineSelect.innerHTML = baselineOptions;
       baselineSelect.dataset.options = baselineOptions;
       baselineSelect.value = state.baselineId;
     }
     const disabled = Boolean(busy || state.active || !current);
-    select.disabled = disabled;
+    select.disabled = Boolean(busy || state.active || !state.lines.length);
+    form.elements.rounds.disabled = disabled;
     select.title = current ? routeLabel(current) : "";
     form.elements.protocol.disabled = disabled;
     form.elements.declared.disabled = disabled;
@@ -138,8 +184,9 @@ function createModelAuthenticity({ invoke, notice, openDialog, render, apps, for
     if (current) {
       const configured = formats[current.line.format] || current.line.format;
       const effective = state.protocol ? `${protocolNames[state.protocol]}（线路配置 ${configured}）` : configured;
-      status.textContent = effective + " · 最多 17 条探针（另计限流重试），可能产生上游用量。";
+      status.textContent = effective + " · 最多 "+(17*state.rounds)+" 条探针（另计限流重试），按轮计费，录制基准仅跑一轮。";
     }
+    else if (state.lines.length) status.textContent="请选择要鉴定的线路并核对模型。";
     else if (!status.querySelector("button")) status.innerHTML = '<button type="button" data-auth-action="routes">先添加线路</button>';
     root.querySelector(".auth-error").textContent = state.error;
     root.querySelector(".auth-error").hidden = !state.error;
@@ -150,7 +197,7 @@ function createModelAuthenticity({ invoke, notice, openDialog, render, apps, for
     if (state.active) {
       progress.querySelector("progress").max = log?.total || 14;
       progress.querySelector("progress").value = log?.done || 0;
-      progress.querySelector("strong").textContent = (log?.done || 0) + " / " + (log?.total || "—");
+      progress.querySelector("strong").textContent = "第 "+state.active.round+"/"+state.active.total+" 轮 · "+(log?.done || 0) + " / " + (log?.total || "—");
       progress.querySelector("p").textContent = state.stopping ? "正在停止…" : (log?.message || "正在连接选定线路…");
       progress.querySelector("button").disabled = state.stopping;
     }
@@ -162,6 +209,7 @@ function createModelAuthenticity({ invoke, notice, openDialog, render, apps, for
       pane.dataset.key = key + phase;
       pane.innerHTML = state.active ? pending(true) : state.report ? result(state.report) : pending(false);
     }
+    drawHistory(root);
     updateTerminal(root);
   }
 
@@ -178,6 +226,7 @@ function createModelAuthenticity({ invoke, notice, openDialog, render, apps, for
       if (event.target.name === "cooldownMs") state.cooldownMs = event.target.value;
     });
     capture("change", (event) => {
+      if (event.target.name === "rounds") state.rounds=Number(event.target.value);
       if (event.target.name === "line") setRoute(event.target.value);
       if (event.target.name === "protocol") state.protocol = event.target.value;
       if (event.target.name === "baseline") state.baselineId = event.target.value;
@@ -401,24 +450,37 @@ function createModelAuthenticity({ invoke, notice, openDialog, render, apps, for
       baselineId: recordName ? null : state.baselineId || null, recordName: recordName || null,
       cooldownMs: Number.isNaN(form.elements.cooldownMs.valueAsNumber) ? null : form.elements.cooldownMs.valueAsNumber,
     };
-    const id = options.runId;
-    state.active = { id };
+    const batch = options.runId, total = recordName ? 1 : state.rounds;
+    state.active = { id:batch, round:1, total };
     state.report = null;
     state.logs = [];
     state.tab = "live";
     state.error = "";
     render();
     try {
+      for(let round=1; round<=total && !state.stopping; round++){
+      const id=round===1?batch:jobId();
+      state.active={id,round,total};
+      state.logs=[];
+      render();
       const progress = new window.__TAURI__.core.Channel();
       progress.onmessage = (event) => {
         if (state.active?.id !== id) return;
         state.logs.push(event);
         render();
       };
-      const report = await invoke("z_run_authenticity", { options, progress });
+      const report = await invoke("z_run_authenticity", { options:{...options,runId:id}, progress });
       state.report = report;
-      notice(report.conclusion.title, true);
-      if (report.baselineSave?.profile) await loadBaselines(report.baselineSave.profile.id);
+      if(report.conclusion.verdict!=="cancelled") remember(report,options,batch,round);
+      if(state.stopping || ["cancelled","inconclusive"].includes(report.conclusion.verdict) || round===total){
+        notice(report.conclusion.title,true);
+        if (report.baselineSave?.profile) await loadBaselines(report.baselineSave.profile.id);
+        break;
+      }
+      state.active.waiting=true;
+      render();
+      await new Promise(resolve=>setTimeout(resolve,options.cooldownMs??1200));
+      }
     } catch (error) {
       state.error = String(error);
     } finally {
@@ -433,6 +495,7 @@ function createModelAuthenticity({ invoke, notice, openDialog, render, apps, for
     state.stopping = true;
     render();
     try {
+      if(state.active.waiting)return;
       await invoke("z_stop_authenticity", { runId: state.active.id });
     } catch (error) {
       state.stopping = false;

@@ -7,6 +7,7 @@ use crate::database::{Database, PRICING_SOURCE_REQUEST, PRICING_SOURCE_RESPONSE}
 use crate::error::AppError;
 use crate::provider::Provider;
 use crate::route_desktop::billing::LinePricing;
+use crate::route_desktop::diagnostics::{self, Trace};
 use crate::services::sql_helpers::{INPUT_TOKEN_SEMANTICS_FRESH, INPUT_TOKEN_SEMANTICS_TOTAL};
 use crate::services::usage_stats::is_placeholder_pricing_model;
 use rusqlite::OptionalExtension;
@@ -116,6 +117,7 @@ pub struct UsageLogger<'a> {
 
 #[derive(Clone)]
 pub(crate) struct RequestRates {
+    trace: Option<Trace>,
     multiplier: Decimal,
     custom: Option<LinePricing>,
 }
@@ -124,6 +126,7 @@ impl From<Decimal> for RequestRates {
     fn from(multiplier: Decimal) -> Self {
         Self {
             multiplier,
+            trace: None,
             custom: None,
         }
     }
@@ -132,8 +135,12 @@ impl From<Decimal> for RequestRates {
 impl From<&Provider> for RequestRates {
     fn from(provider: &Provider) -> Self {
         Self {
+            trace: diagnostics::current(),
             multiplier: crate::provider::billing_multiplier(provider),
-            custom: provider.meta.as_ref().and_then(|meta| meta.zrouter_pricing.clone()),
+            custom: provider
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.zrouter_pricing.clone()),
         }
     }
 }
@@ -145,10 +152,21 @@ impl<'a> UsageLogger<'a> {
 
     /// 记录成功的请求
     pub fn log_request(&self, log: &RequestLog) -> Result<(), AppError> {
+        self.record(log, None, None)
+    }
+
+    fn record(
+        &self,
+        log: &RequestLog,
+        trace: Option<Trace>,
+        input_rate: Option<Decimal>,
+    ) -> Result<(), AppError> {
         let desktop = log
             .app_type
             .parse::<AppType>()
             .is_ok_and(|app| crate::route_desktop::routing::enabled(self.db, &app));
+        let savings =
+            desktop.then(|| diagnostics::estimate(self.db, log, input_rate, trace.as_ref()));
         let mut conn = crate::database::lock_conn!(self.db.conn);
         let tx = conn
             .transaction()
@@ -270,6 +288,14 @@ impl<'a> UsageLogger<'a> {
             .map_err(|e| AppError::Database(format!("记录请求日志失败: {e}")))?;
 
         if desktop && affected_rows > 0 {
+            if let Some((cache, split)) = savings {
+                if let Err(e) = tx.execute(
+                    "INSERT OR REPLACE INTO zrouter_savings VALUES (?1,?2,?3)",
+                    rusqlite::params![request_id, cache, split],
+                ) {
+                    log::warn!("无法记录节省估算: {e}");
+                }
+            }
             if let Some(cost) = &log.cost {
                 crate::route_desktop::budget::charge(
                     &tx,
@@ -282,6 +308,7 @@ impl<'a> UsageLogger<'a> {
         tx.commit().map_err(|e| AppError::Database(e.to_string()))?;
 
         if affected_rows > 0 {
+            diagnostics::store(trace, &request_id, log);
             if collision {
                 log::warn!(
                     "usage request_id collision: primary={}, fallback={request_id}",
@@ -364,7 +391,7 @@ impl<'a> UsageLogger<'a> {
             cost_multiplier: "1.0".to_string(),
         };
 
-        self.log_request(&log)
+        self.record(&log, diagnostics::current(), None)
     }
 
     /// 获取模型定价
@@ -422,37 +449,43 @@ impl<'a> UsageLogger<'a> {
         provider_type: Option<String>,
         is_streaming: bool,
     ) -> Result<(), AppError> {
-        let RequestRates { multiplier, custom } = rates.into();
-        let (cost, multiplier) = if let Some(rates) =
-            custom.filter(|_| self.uses_outbound_pricing(&app_type))
-        {
-            let (pricing, usd_rate, reasoning) = rates.rates().map_err(AppError::Config)?;
-            let cost = CostCalculator::calculate_with_reasoning_rate(
-                &usage,
-                &pricing,
-                usd_rate,
-                crate::services::sql_helpers::is_cache_inclusive_app(&app_type),
-                reasoning,
-            );
-            (Some(cost), usd_rate)
-        } else {
-            let pricing = self.get_model_pricing(&pricing_model)?;
-            if pricing.is_none()
-                && usage.has_billable_tokens()
-                && !is_placeholder_pricing_model(&pricing_model)
-            {
-                log::warn!("[USG-002] 模型定价未找到: {pricing_model}");
-            }
-            (
-                CostCalculator::try_calculate_for_app(
-                    &app_type,
+        let RequestRates {
+            multiplier,
+            custom,
+            trace,
+        } = rates.into();
+        let input_rate;
+        let (cost, multiplier) =
+            if let Some(rates) = custom.filter(|_| self.uses_outbound_pricing(&app_type)) {
+                let (pricing, usd_rate, reasoning) = rates.rates().map_err(AppError::Config)?;
+                input_rate = Some(pricing.input_cost_per_million);
+                let cost = CostCalculator::calculate_with_reasoning_rate(
                     &usage,
-                    pricing.as_ref(),
+                    &pricing,
+                    usd_rate,
+                    crate::services::sql_helpers::is_cache_inclusive_app(&app_type),
+                    reasoning,
+                );
+                (Some(cost), usd_rate)
+            } else {
+                let pricing = self.get_model_pricing(&pricing_model)?;
+                input_rate = pricing.as_ref().map(|p| p.input_cost_per_million);
+                if pricing.is_none()
+                    && usage.has_billable_tokens()
+                    && !is_placeholder_pricing_model(&pricing_model)
+                {
+                    log::warn!("[USG-002] 模型定价未找到: {pricing_model}");
+                }
+                (
+                    CostCalculator::try_calculate_for_app(
+                        &app_type,
+                        &usage,
+                        pricing.as_ref(),
+                        multiplier,
+                    ),
                     multiplier,
-                ),
-                multiplier,
-            )
-        };
+                )
+            };
 
         let log = RequestLog {
             request_id,
@@ -473,7 +506,7 @@ impl<'a> UsageLogger<'a> {
             cost_multiplier: multiplier.normalize().to_string(),
         };
 
-        self.log_request(&log)
+        self.record(&log, trace, input_rate)
     }
 }
 

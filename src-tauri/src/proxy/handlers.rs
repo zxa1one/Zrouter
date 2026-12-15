@@ -3765,8 +3765,9 @@ async fn log_forward_error(
         .unwrap_or_else(|| request_model.clone());
     let session_id = ctx.session_id.clone();
     let latency_ms = ctx.latency_ms();
+    let trace = crate::route_desktop::diagnostics::current();
     let write = tokio::task::spawn_blocking(move || {
-        UsageLogger::new(&db).log_error_with_context(
+        crate::route_desktop::diagnostics::with_trace(trace, || UsageLogger::new(&db).log_error_with_context(
             request_id,
             provider_id,
             app_type,
@@ -3778,7 +3779,7 @@ async fn log_forward_error(
             is_streaming,
             Some(session_id),
             None,
-        )
+        ))
     });
     if let Err(e) = write.await.unwrap_or_else(|e| {
         Err(crate::error::AppError::Database(format!(

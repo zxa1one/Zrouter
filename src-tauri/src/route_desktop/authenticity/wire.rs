@@ -113,7 +113,7 @@ impl Wire {
     }
 }
 
-pub(super) struct Redactor(Vec<String>);
+pub(crate) struct Redactor(Vec<String>);
 
 impl Redactor {
     pub fn new(key: &str) -> Self {

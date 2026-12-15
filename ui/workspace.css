@@ -1,5 +1,8 @@
 .top-actions, #theme-control, .top-actions button { -webkit-app-region: no-drag; pointer-events: auto; }
 .top-actions { position: relative; z-index: 2; }
+.topbar, .engine { -webkit-user-select: none; user-select: none; }
+/* Tauri checks the exact pointer target, not its ancestors. */
+.brand *, .engine > * > * { pointer-events: none; }
 #theme-control {
   display: flex; flex: none; gap: 2px; padding: 2px; border-radius: 18px;
   border: 1px solid var(--line); background: var(--surface-soft);
@@ -89,8 +92,18 @@
   opacity: 0; transition: opacity 180ms ease-out;
 }
 .scope-bar button[data-scope-id=""] { min-width: 58px; flex: 0 0 auto; }
-.scope-copy { display: grid; justify-items: start; gap: 2px; line-height: 1.14; }
-.scope-copy strong { font-size: inherit; font-weight: 710; }
+.scope-copy { display: grid; min-width: 0; justify-items: start; gap: 2px; line-height: 1.14; }
+.scope-copy strong { max-width: 100%; font-size: inherit; font-weight: 710; }
+.scope-ring {
+  pointer-events: none; position: absolute; inset: 0; border-radius: inherit;
+  box-shadow: inset 0 0 0 1.5px var(--signal), inset 0 0 15px var(--focus);
+  opacity: 0;
+}
+.scope-bar button[aria-pressed=false] .scope-ring { visibility: hidden; }
+.scope-bar button[aria-pressed=true]::after {
+  content: ""; position: absolute; left: calc(50% - 14px); bottom: 0;
+  width: 28px; height: 2px; border-radius: 2px; background: var(--signal);
+}
 .scope-status { display: inline-flex; align-items: center; gap: 4px; font-size: 10px; color: inherit; }
 .scope-bar .client-mark {
   width: 28px;
@@ -111,6 +124,8 @@
 }
 .scope-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: #8994ac; }
 .scope-dot.routed { background: var(--green); box-shadow: 0 0 0 2px #10b98140; }
+.client-count { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.client-count .truncate { max-width: 185px; padding-right: 10px; border-right: 1px solid var(--line); }
 .primary-panel > .section-head { flex-wrap: wrap; justify-content: space-between; }
 .primary-panel > .section-head > .section-title { flex: none; }
 .primary-panel .line-badges { min-width: min(11.5ch, 100%); flex: 1 1 auto; max-width: 100%; flex-wrap: wrap; }
@@ -391,3 +406,21 @@ nav button:enabled:hover,
 @media (max-height: 720px) {
   .mascot { height: clamp(252px, calc(100vh - 344px), 390px); }
 }
+
+.insights,.auth-history { padding:14px; min-width:0 }
+.insights { background:var(--surface-soft); border:1px solid var(--line); border-radius:10px; margin:10px 0 }
+.insights h3 { font-size:14px; margin:14px 0 4px }
+.insights small,.history-list small {color:var(--muted)}
+.quality-row,.history-list>div {padding:9px 0; border-top:1px solid var(--line); margin-top:6px; overflow-wrap:anywhere}
+.quality-row {display:grid; grid-template-columns: 3fr 2fr; gap:14px; align-items:center}
+.quality-bars {height:34px;display:flex;align-items:end;gap:3px}
+.quality-bars i {flex:1;border-radius:3px 3px 0 0;background:var(--orange)}
+.quality-bars .idle {opacity:.22}
+.quality-bars .failed {background:#f59e0b}
+.history-list {max-height:240px;overflow:auto}
+.log-line[data-action=packet] {cursor:pointer}
+.log-line[data-action=packet]:hover {background:rgba(140,160,210,.16)}
+#dialog[data-layout=packet] {width:min(780px,92vw)}
+#dialog[data-layout=packet] pre {max-height:210px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+#dialog[data-layout=packet] summary {cursor:pointer;padding:6px 0}
+#dialog[data-layout=packet] small {overflow-wrap:anywhere}

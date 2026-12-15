@@ -344,7 +344,9 @@ main:focus { outline: none; }
 #notice {
   position: fixed;
   z-index: 5;
-  top: 73px;
+  bottom: 42px;
+  max-height: calc(100vh - 200px);
+  overflow: auto;
   right: 18px;
   display: flex;
   align-items: center;

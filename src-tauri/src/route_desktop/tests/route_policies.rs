@@ -255,6 +255,24 @@ async fn exact_glob_and_default_rewrite_before_conversion_and_split_keeps_the_pr
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value.to_owned()))
     .collect();
+    let price = |n: &str| {
+        Some(crate::route_desktop::billing::LinePricing {
+            input: n.into(),
+            output: n.into(),
+            cache_read: "0".into(),
+            cache_creation: "0".into(),
+            reasoning: None,
+            usd_rate: "1".into(),
+        })
+    };
+    let mut primary = state
+        .db
+        .get_provider_by_id("primary", &app)
+        .unwrap()
+        .unwrap();
+    primary.meta.as_mut().unwrap().zrouter_pricing = price("10");
+    state.db.save_provider(&app, &primary).unwrap();
+    low.meta.as_mut().unwrap().zrouter_pricing = price("1");
     state.db.save_provider(&app, &low).unwrap();
     state
         .db
@@ -307,6 +325,37 @@ async fn exact_glob_and_default_rewrite_before_conversion_and_split_keeps_the_pr
             && row["model"] == "deepseek-chat"
             && row["reasoning"] == 3));
     assert!(rows.iter().any(|row| row["event"] == "split"));
+    use super::super::diagnostics;
+    let id = rows
+        .iter()
+        .find(|row| row["requestModel"] == "claude-opus")
+        .unwrap()["eventId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let packet = diagnostics::z_packet(id.clone(), "claude".into(), "primary".into()).unwrap();
+    assert!(packet["response"].as_str().unwrap().contains("msg_main"));
+    let result = diagnostics::replay(
+        &state,
+        id,
+        "claude".into(),
+        "primary".into(),
+        "low".into(),
+        "manual-model".into(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["status"], 200, "{result}");
+    assert_eq!(hits.lock().unwrap().last().unwrap(), "manual-model");
+    assert_eq!(
+        super::super::control::preferred_primary(&state.db, &app).as_deref(),
+        Some("primary")
+    );
+    let filters = serde_json::from_value(json!({"trend":true})).unwrap();
+    let usage = monitor::query_logs(&state.db, filters).unwrap();
+    assert_eq!(usage["quality"].as_array().unwrap().len(), 2);
+    assert_eq!(usage["savings"]["splitCount"], 3);
+    assert!((usage["savings"]["split"].as_f64().unwrap() - 0.00054).abs() < 1e-8);
     restore_and_stop(&state).await.unwrap();
     main_task.abort();
     low_task.abort();
@@ -501,6 +550,23 @@ async fn settled_stream_cost_uses_request_rates_and_blocks_after_log_clear() {
         .parse::<rust_decimal::Decimal>()
         .unwrap();
     assert_eq!(amount, rust_decimal::Decimal::new(9025, 4));
+    let summary = monitor::query_logs(
+        &state.db,
+        serde_json::from_value(json!({"trend":true})).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(summary["savings"]["cacheCount"], 1);
+    assert!((summary["savings"]["cache"].as_f64().unwrap() - 0.0325).abs() < 1e-8);
+    let packet = super::super::diagnostics::z_packet(
+        row["eventId"].as_str().unwrap().into(),
+        "codex".into(),
+        row["providerId"].as_str().unwrap().into(),
+    )
+    .unwrap();
+    assert!(packet["response"]
+        .as_str()
+        .unwrap()
+        .contains("response.completed"));
     assert_eq!(
         (
             row["input"].as_u64(),

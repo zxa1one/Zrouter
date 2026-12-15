@@ -1616,6 +1616,12 @@ impl RequestForwarder {
             extensions,
             adapter,
         } = *attempt;
+        if self.desktop_routing {
+            crate::route_desktop::diagnostics::incoming(
+                &body,
+                self.split_target_id.as_ref() == Some(&provider.id),
+            );
+        }
         *codex_upstream_format_out = None;
         self.set_last_outbound_model(None);
         // 使用适配器提取 base_url
@@ -2738,6 +2744,7 @@ impl RequestForwarder {
             crate::redact_url_for_log_with_secrets(&url, &log_secrets)
         };
 
+        crate::route_desktop::diagnostics::outgoing(&body_bytes, &target_for_log, &log_secrets);
         // 输出请求信息日志
         let tag = adapter.name();
         let request_model = filtered_body
@@ -2855,7 +2862,8 @@ impl RequestForwarder {
             }
         }
 
-        // 检查响应状态
+        // Inspect chunks as the existing consumer reads them, without buffering the stream.
+        let response = crate::route_desktop::diagnostics::inspect(response);
         let status = response.status();
 
         if let Some(route) = &auto_route {

@@ -60,7 +60,7 @@
     </symbol>
   </svg>
 
-  <header class="topbar">
+  <header class="topbar" data-tauri-drag-region>
     <div class="brand" data-tauri-drag-region>
       <div class="brand-mark" data-tauri-drag-region><svg class="icon" aria-hidden="true"><use href="#i-flower"/></svg></div>
       <div data-tauri-drag-region><strong>Zrouter</strong><small>CC Switch Rust Routing Client</small></div>
@@ -78,7 +78,7 @@
   </header>
 
   <div class="workspace">
-    <aside class="sidebar">
+    <aside class="sidebar" data-tauri-drag-region>
       <section id="mascot" class="mascot" aria-label="伴随舞台">
         <div class="stage-media" data-blend="true" aria-hidden="true">
           <svg id="mascot-placeholder" viewBox="0 0 160 220">
@@ -109,7 +109,7 @@
       </nav>
     </aside>
 
-    <main id="main" tabindex="-1" aria-labelledby="view-title">
+    <main id="main" tabindex="-1" aria-labelledby="view-title" data-tauri-drag-region>
       <div class="view-heading">
         <div id="scope-wrap" class="segmented scope-bar" role="group" aria-label="线路所属客户端" hidden>
           <div id="scope-items" class="segment-items"></div>
@@ -130,15 +130,15 @@
     <button id="dismiss-notice" type="button" aria-label="关闭提示" title="关闭提示"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
   </aside>
 
-  <footer class="engine" aria-label="内核状态">
-    <strong class="engine-brand"><i></i><span id="version">Zrouter Engine</span></strong>
-    <span class="engine-item"><span>本地监听</span><b id="engine-address">127.0.0.1:15722</b></span>
-    <span class="engine-item" title="本机客户端与路由器之间每秒收发的 HTTP 字节"><span>吞吐量</span><b id="traffic">0.0 KB/s</b></span>
-    <span class="engine-item" title="最近成功请求的生成速率"><span>生成</span><b id="engine-speed">—</b></span>
-    <span class="engine-item" title="最近成功请求的首字延迟"><span>TTFT</span><b id="engine-ttft">—</b></span>
-    <span class="engine-item"><span>活跃连接</span><b id="connections">0</b></span>
-    <span class="engine-item"><span>故障转移</span><b id="engine-failover">—</b></span>
-    <span class="engine-item"><span>重试</span><b id="engine-retries">—</b></span>
+  <footer class="engine" aria-label="内核状态" data-tauri-drag-region>
+    <strong class="engine-brand" data-tauri-drag-region><i></i><span id="version">Zrouter Engine</span></strong>
+    <span class="engine-item" data-tauri-drag-region><span>本地监听</span><b id="engine-address">127.0.0.1:15722</b></span>
+    <span class="engine-item" data-tauri-drag-region title="本机客户端与路由器之间每秒收发的 HTTP 字节"><span>吞吐量</span><b id="traffic">0.0 KB/s</b></span>
+    <span class="engine-item" data-tauri-drag-region title="所有客户端中最近一次成功请求的生成速率"><span>生成</span><b id="engine-speed">—</b></span>
+    <span class="engine-item" data-tauri-drag-region title="所有客户端中最近一次成功请求的首字延迟"><span>TTFT</span><b id="engine-ttft">—</b></span>
+    <span class="engine-item" data-tauri-drag-region><span>活跃连接</span><b id="connections">0</b></span>
+    <span class="engine-item" data-tauri-drag-region><span>故障转移</span><b id="engine-failover">—</b></span>
+    <span class="engine-item" data-tauri-drag-region><span>重试</span><b id="engine-retries">—</b></span>
   </footer>
 
   <dialog id="dialog" aria-labelledby="dialog-title">

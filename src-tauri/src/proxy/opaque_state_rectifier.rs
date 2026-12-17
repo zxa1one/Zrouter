@@ -44,7 +44,7 @@ const ENCRYPTED_PART_PLACEHOLDER: &str = "[encrypted content omitted]";
 const UNREADABLE_AGENT_TASK_CODE: &str = "unreadable_encrypted_agent_task";
 
 /// 子 agent 读不到任务时返回给 Codex 的说明。
-const UNREADABLE_AGENT_TASK_MESSAGE: &str = "子 agent 的任务由主 agent 那家供应商加密，当前供应商解不开（主、子 agent 不在同一家）。可以在 CC Switch 设置 → 应用配置 → Codex 里打开「聚合模式下子 agent 用经典工具」后重启 Codex，或让子 agent 用和主 agent 同一家的模型。 (The sub-agent task was encrypted by the main agent's provider and this provider cannot read it. Turn on \"Classic sub-agent tools in aggregation\" under CC Switch Settings > App config > Codex and restart Codex, or give the sub-agent a model from the main agent's provider.)";
+const UNREADABLE_AGENT_TASK_MESSAGE: &str = "Zrouter 无法将主 agent 供应商加密的任务交给另一家供应商解密。请让子 agent 使用与主 agent 相同供应商的模型。 (The sub-agent task was encrypted by the main agent’s provider. Choose a sub-agent model from the same provider.)";
 
 /// 上游拒绝了请求里的密文，重试前要去掉哪些状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

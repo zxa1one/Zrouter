@@ -653,8 +653,8 @@ fn apply(
             ] {
                 put(&tx, key, &value.map_err(|_| "备份设置无效。")?).map_err(sql_error)?;
             }
-            tx.execute("UPDATE proxy_config SET listen_address=?1,listen_port=?2,max_retries=?3,circuit_failure_threshold=?4,circuit_timeout_seconds=?5",
-                params![ip.to_string(),settings.listen_port,settings.preferences.retries,settings.preferences.circuit_failures,settings.preferences.circuit_cooldown]).map_err(sql_error)?;
+            tx.execute("UPDATE proxy_config SET listen_address=?1,listen_port=?2,max_retries=?3,circuit_failure_threshold=CASE WHEN auto_failover_enabled OR ?6 THEN ?4 ELSE 0 END,circuit_timeout_seconds=?5",
+                params![ip.to_string(),settings.listen_port,settings.preferences.retries,settings.preferences.circuit_failures,settings.preferences.circuit_cooldown,settings.preferences.single_line_breaker]).map_err(sql_error)?;
         }
     }
     tx.commit().map_err(sql_error)?;

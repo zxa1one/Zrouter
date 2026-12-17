@@ -1204,7 +1204,7 @@ pub async fn handle_responses_websocket() -> (StatusCode, Json<Value>) {
             "error": {
                 "type": "invalid_request_error",
                 "code": "websocket_not_supported",
-                "message": "CC Switch local routing does not support Responses over WebSocket; use HTTP",
+                "message": "Zrouter local routing does not support Responses over WebSocket; use HTTP",
             }
         })),
     )
@@ -2596,16 +2596,20 @@ fn codex_proxy_error_json(
         return body;
     };
 
-    let message = if upstream_status == Some(413) {
-        // 413 来自上游渠道商的网关（典型是 nginx 的 client_max_body_size），不是 CC
-        // Switch 本地代理的限制（本地 DefaultBodyLimit 已放到 200MB）。上游响应体往往是
-        // 一整段 nginx HTML，对用户毫无价值，这里替换成明确指向上游 + 可操作的指引，
-        // 避免「以为是 CC Switch 封装了 nginx / 是本地代理的锅」这种反复出现的误解。
+    let balance_error = matches!(error, ProxyError::UpstreamError { body: Some(raw), .. }
+        if super::error_mapper::insufficient_balance(raw));
+    let message = if balance_error {
+        format!(
+            "Zrouter · 线路余额不足。线路 {provider_name} · 模型 {request_model} · Codex {endpoint} · HTTP {}。请检查上游账户余额或 API Key 可用额度（insufficient balance）。",
+            upstream_status.unwrap_or_default()
+        )
+    } else if upstream_status == Some(413) {
+        // 上游网关可能返回整页 HTML，这里只展示可操作的请求体大小提示。
         format!(
             concat!(
                 "Upstream provider rejected the request with HTTP 413 (Payload Too Large). ",
                 "The request body exceeds the upstream gateway's size limit; this is the ",
-                "provider's server-side limit, not a CC Switch limit. ",
+                "provider's server-side limit, not a Zrouter limit. ",
                 "Provider: {provider}; model: {model}; endpoint: {endpoint}. ",
                 "To recover, shrink the request: run /compact, remove large pasted logs or ",
                 "inline images, or ask the provider to raise its request body limit ",
@@ -2626,7 +2630,7 @@ fn codex_proxy_error_json(
             .map(|status| format!("; upstream_status: HTTP {status}"))
             .unwrap_or_default();
         format!(
-            "CC Switch local proxy failed while handling Codex endpoint {endpoint}. Provider: {provider_name}; model: {request_model}{status_fragment}; cause: {cause}"
+            "Zrouter local proxy failed while handling Codex endpoint {endpoint}. Provider: {provider_name}; model: {request_model}{status_fragment}; cause: {cause}"
         )
     };
 
@@ -2682,7 +2686,7 @@ fn codex_proxy_error_code(error: &ProxyError) -> &'static str {
         ProxyError::ForwardFailed(_) => "cc_switch_forward_failed",
         ProxyError::Timeout(_) => "cc_switch_timeout",
         ProxyError::NoAvailableProvider => "cc_switch_no_available_provider",
-        ProxyError::AllProvidersCircuitOpen => "cc_switch_all_providers_circuit_open",
+        ProxyError::AllProvidersCircuitOpen(_) => "cc_switch_all_providers_circuit_open",
         ProxyError::NoProvidersConfigured => "cc_switch_no_providers_configured",
         ProxyError::MaxRetriesExceeded => "cc_switch_max_retries_exceeded",
         ProxyError::ConfigError(_) => "cc_switch_config_error",
@@ -5208,7 +5212,7 @@ data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}\n
         let body = codex_proxy_error_json("DeepSeek", "deepseek-chat", "/responses", &error);
 
         let message = body["error"]["message"].as_str().unwrap();
-        assert!(message.contains("CC Switch local proxy failed"));
+        assert!(message.contains("Zrouter local proxy failed"));
         assert!(message.contains("DeepSeek"));
         assert!(message.contains("deepseek-chat"));
         assert!(message.contains("/responses"));
@@ -5216,6 +5220,21 @@ data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}\n
         assert_eq!(body["error"]["code"], "cc_switch_forward_failed");
         assert_eq!(body["error"]["provider"], "DeepSeek");
         assert_eq!(body["error"]["model"], "deepseek-chat");
+    }
+
+    #[test]
+    fn codex_forbidden_keeps_permission_and_billing_service_errors_distinct() {
+        for cause in ["permission denied", "billing service unavailable"] {
+            let error = ProxyError::UpstreamError {
+                status: 403,
+                body: Some(serde_json::json!({"error":{"message":cause,"type":"billing_error"}}).to_string()),
+            };
+            let body = codex_proxy_error_json("fixture-primary", "test-model", "/responses", &error);
+            let message = body["error"]["message"].as_str().unwrap();
+            assert!(message.contains("Zrouter") && message.contains(cause));
+            assert!(!message.contains("余额不足"));
+            assert_eq!(body["error"]["upstream_status"], 403);
+        }
     }
 
     #[test]
@@ -5253,7 +5272,8 @@ data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}\n
 
         let message = body["error"]["message"].as_str().unwrap();
         // 不再误导成「本地代理失败」
-        assert!(!message.contains("CC Switch local proxy failed"));
+        assert!(!message.contains("CC Switch"));
+        assert!(message.contains("Zrouter"));
         // 明确指向上游 + 体积超限 + 可操作指引
         assert!(message.contains("413"));
         assert!(message.to_lowercase().contains("upstream"));

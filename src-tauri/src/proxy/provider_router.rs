@@ -130,7 +130,17 @@ impl ProviderRouter {
         }
         let mut result = Vec::new();
         let mut total_providers = 0usize;
-        let mut circuit_open_count = 0usize;
+        // Keep the earliest eligible retry and its own line name, never raw upstream errors.
+        let mut blocked: Option<(String, CircuitSnapshot)> = None;
+        let mut remember = |name: &str, snapshot: CircuitSnapshot| {
+            if blocked
+                .as_ref()
+                .is_none_or(|(_, old)| snapshot.remaining_seconds < old.remaining_seconds)
+            {
+                let name = name.chars().filter(|c| !c.is_control()).take(80).collect();
+                blocked = Some((name, snapshot));
+            }
+        };
 
         if auto_failover_enabled
             && current_provider
@@ -217,24 +227,31 @@ impl ProviderRouter {
                     .get_or_create_circuit_breaker(app_type, &provider.id)
                     .await;
 
-                if breaker.is_available().await {
+                let snapshot = breaker.snapshot();
+                if snapshot.state != super::circuit_breaker::CircuitState::Open
+                    && (!desktop || !snapshot.probing)
+                {
                     result.push(provider);
                 } else {
-                    circuit_open_count += 1;
+                    remember(&provider.name, snapshot);
                 }
             }
         } else {
             if let Some(current) = split.or(current_provider) {
                 total_providers = 1;
-                if desktop
-                    && provider_supports_failover(app_type, &current)
-                    && !self
-                        .get_or_create_circuit_breaker(app_type, &current.id)
-                        .await
-                        .is_available()
-                        .await
+                let snapshot = if desktop && provider_supports_failover(app_type, &current) {
+                    Some(
+                        self.get_or_create_circuit_breaker(app_type, &current.id)
+                            .await
+                            .snapshot(),
+                    )
+                } else {
+                    None
+                };
+                if let Some(snapshot) = snapshot
+                    .filter(|s| s.state == super::circuit_breaker::CircuitState::Open || s.probing)
                 {
-                    circuit_open_count = 1;
+                    remember(&current.name, snapshot);
                 } else {
                     result.push(current);
                 }
@@ -242,9 +259,26 @@ impl ProviderRouter {
         }
 
         if result.is_empty() {
-            if total_providers > 0 && circuit_open_count == total_providers {
-                log::warn!("[{app_type}] [FO-004] 所有供应商均已熔断");
-                return Err(AppError::AllProvidersCircuitOpen);
+            if let Some((name, snapshot)) = blocked {
+                log::warn!("[{app_type}] [FO-004] 所有候选线路均已熔断");
+                let policy = if auto_failover_enabled {
+                    format!("自动故障转移已开启，{total_providers} 条候选线路均暂不可用")
+                } else {
+                    "自动故障转移未开启，只使用指定线路".to_owned()
+                };
+                let retry = if snapshot.probing {
+                    format!("正在探活，剩余冷却 {} 秒", snapshot.remaining_seconds)
+                } else {
+                    format!("剩余冷却 {} 秒", snapshot.remaining_seconds)
+                };
+                return Err(AppError::AllProvidersCircuitOpen(format!(
+                    "Zrouter：{name} 连续失败 {} 次{}，已熔断，{retry}。{policy}。",
+                    snapshot.failures,
+                    snapshot
+                        .last_status
+                        .map(|code| format!("（最近 HTTP {code}）"))
+                        .unwrap_or_default()
+                )));
             } else {
                 log::warn!("[{app_type}] [FO-005] 未配置供应商");
                 return Err(AppError::NoProvidersConfigured);
@@ -279,6 +313,20 @@ impl ProviderRouter {
         }
     }
 
+    pub(crate) async fn reserve_cooldown_probe(
+        &self,
+        app: &AppType,
+        id: &str,
+    ) -> Option<ProviderPermit> {
+        let breakers = self.circuit_breakers.read().await;
+        let attempt = breakers.get(&format!("{app}:{id}"))?.cooldown_probe()?;
+        Some(ProviderPermit {
+            allowed: true,
+            used_half_open_permit: false,
+            attempt: Some(attempt),
+        })
+    }
+
     /// 记录供应商请求结果
     pub async fn record_result(
         &self,
@@ -309,6 +357,7 @@ impl ProviderRouter {
         app_type: &AppType,
         permit: Option<&ProviderPermit>,
         success: bool,
+        status: Option<u16>,
         error: Option<String>,
     ) -> Result<(), AppError> {
         let Some(attempt) = permit.and_then(|permit| permit.attempt.as_ref()) else {
@@ -321,7 +370,7 @@ impl ProviderRouter {
         if breakers
             .get(&key)
             .is_some_and(|breaker| attempt.belongs_to(breaker))
-            && attempt.record(success)
+            && attempt.record(success, status)
         {
             self.update_health(provider_id, app_type, success, error)
                 .await?;

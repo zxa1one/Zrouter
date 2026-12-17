@@ -512,9 +512,18 @@ function clientTile(row) {
 
 function circuitBadge(line) {
   const circuit = overview()?.circuits?.[line?.id];
-  if (circuit?.state === "open") return pill(`熔断冷却中 · ${circuit.remainingSeconds}s`, "warn");
+  if (circuit?.state === "open") return pill(circuit.probing ? "正在探活" : `熔断冷却 · ${circuit.remainingSeconds}s`, "warn");
   if (circuit?.state === "half_open") return pill("半开探活", "warn");
   return "";
+}
+
+function retryPrimary(line) {
+  if (!line || line.id !== primaryId() || !circuitBadge(line)) return "";
+  const circuit = overview().circuits[line.id];
+  const title = `仅向 ${line.name} 的 ${line.model || "未配置模型"} 发送一条轻量探活，可能计费。不会重发原对话。`;
+  return action("强制重试当前线路", "retry-primary", line.id, {
+    title, className: "breaker-retry", disabled: busy || circuit.probing || !line.model,
+  });
 }
 
 function resetCircuit(line) {
@@ -540,6 +549,11 @@ function lineFailed(id, app = scope) {
     || probes[lineKey(app, id)]?.outcome === "failed" || Boolean(lineTraffic(app, id)?.failed);
 }
 
+function httpLabel(result) {
+  const hint = result.insufficientBalance ? " · 线路余额不足" : "";
+  return `HTTP ${result.status}${result.status === 200 ? " OK" : ""}${hint}`;
+}
+
 function probeLabel(line) {
   if (!line) return "";
   const result = probes[lineKey(scope, line.id)];
@@ -549,7 +563,7 @@ function probeLabel(line) {
     return success && !lineFailed(line.id) ? `<span class="good probe-latency" title="${attr(lastAvailable)}">转发正常</span>` : "";
   }
   if (result.outcome === "failed") {
-    const status = result.status ? `HTTP ${result.status}` : "探活失败";
+    const status = result.status ? httpLabel(result) : "探活失败";
     const detail = [status, result.requestUrl, result.model && `模型 ${result.model}`, result.error].filter(Boolean).join("\n");
     return `<button type="button" class="probe-error" data-action="probe-detail" data-id="${attr(line.id)}"
       title="${attr(detail)}" aria-label="${status}，查看测速详情">${html(status)}</button>`;
@@ -562,7 +576,7 @@ function showProbeDetail(line) {
   if (!result) return;
   openDialog("线路测速详情", `<dl class="probe-detail">
     <div><dt>线路</dt><dd>${html(line.name)}</dd></div>
-    <div><dt>状态</dt><dd>${html(result.status ? `HTTP ${result.status}` : "探活失败")}</dd></div>
+    <div><dt>状态</dt><dd>${html(result.status ? httpLabel(result) : "探活失败")}</dd></div>
     <div><dt>请求 URL</dt><dd><code>${html(result.requestUrl || "未发送")}</code></dd></div>
     <div><dt>发送模型</dt><dd><code>${html(result.model || "—")}</code></dd></div>
   </dl><div class="probe-excerpt"><strong>${result.status ? "上游响应（前 200 字）" : "探活错误"}</strong>
@@ -577,6 +591,7 @@ function queueRow(line, index, queue, expanded = false, sortable = expanded) {
   const state = focused ? "主线路" : isActive ? "接管中" : failed ? "异常" : ranked ? "备用待命" : "未加入队列";
   const mood = isActive ? "good" : failed ? "bad" : focused ? "warn" : "";
   const controls = [
+    focused ? retryPrimary(line) : "",
     resetCircuit(line),
     expanded && line.balance ? action("查余额", "refresh-balance", line.id, { disabled: busy }) : "",
     sortable && ranked ? action("↑", "up", line.id, { disabled: busy || index === 0, title: "提高优先级" }) : "",
@@ -605,8 +620,9 @@ function primaryPanel(line, status) {
   const showKey = line && reveal?.id === line.id && reveal.scope === scope;
   const latency = lineTraffic(scope, line?.id)?.metrics?.latency;
   const state = !status.running ? "等待启用" : !current ? "未接管"
+    : circuitBadge(line) && current.provider_id === line?.id ? "熔断保护"
     : current.provider_id === line?.id ? "运行中" : "备用接管中";
-  const stateTone = state === "运行中" ? "good" : state === "备用接管中" ? "warn" : "";
+  const stateTone = state === "运行中" ? "good" : ["备用接管中","熔断保护"].includes(state) ? "warn" : "";
   const exampleFormat = choices[scope].includes("openai_chat") ? "openai_chat" : choices[scope][0];
   const endpoint = line?.endpoint || (scope === "gemini" ? presets.gemini.endpoint : presets.deepseek.endpoint);
   const protocol = protocolLabel(scope, line?.format || exampleFormat);
@@ -620,7 +636,10 @@ function primaryPanel(line, status) {
         <span class="line-tag truncate ${line ? "" : "unset"}" title="${attr(line?.name)}">${line ? html(line.name) : "未配置主线路"}</span>
       </div>
     </div>
-    ${circuitBadge(line) ? `<div class="cluster breaker-strip">${circuitBadge(line)}${resetCircuit(line)}</div>` : ""}
+    ${circuitBadge(line) ? `<div class="cluster breaker-strip">
+      <div class="cluster">${circuitBadge(line)}<small>连续失败 ${overview().circuits[line.id].failures ?? data.preferences.circuitFailures} 次${overview().circuits[line.id].lastStatus ? " · HTTP " + overview().circuits[line.id].lastStatus : ""} · ${overview().failover ? "自动故障转移已开启" : "自动故障转移未开启"}</small></div>
+      <div class="cluster">${retryPrimary(line)}${resetCircuit(line)}</div>
+    </div>` : ""}
     ${line?.model ? `<div class="primary-model truncate" title="${attr(line.model)}"><span>上游模型</span><code>${html(line.model)}</code></div>` : ""}
     <div class="credentials" data-placeholder="${!line}">
       <div class="credential">
@@ -783,7 +802,7 @@ function logRows(rows) {
       : row.pricingKnown === false ? '<span class="log-cost">未定价</span>' : "";
     const tone = row.status >= 400 || row.status === 0 ? "bad"
       : row.status >= 200 && row.status < 300 ? "good" : "warn";
-    const result = row.status === 0 ? "连接失败" : `HTTP ${row.status}${row.status === 200 ? " OK" : ""}`;
+    const result = row.status === 0 ? "连接失败" : httpLabel(row);
     return `<div ${row.event==="request"?`role="button" tabindex="0" data-action="packet" data-id="${attr(row.eventId)}" title="查看请求与重放"`:""} class="log-line ${row.event === "failover" ? "log-switch" : ""}">
       <span class="log-time">[${html(timeLabel(row.time * 1000))}]</span>
       <span class="log-message">${type ? `<span class="log-event">${type}</span>` : ""}
@@ -871,10 +890,11 @@ async function showPacket(id){
   const args={id,app:row.app,provider:row.providerId};
   const packet=await invoke("z_packet",args);
   const routes=(data.lines[row.app]||[]).filter(l=>l.id!==row.providerId);
-  const summary=`<p>${html(row.name)} · HTTP ${row.status} · 总耗时 ${row.latency} ms · TTFT ${row.firstTokenMs??"—"} ms</p>`;
-  if(!packet)return openDialog("请求详情",summary+"<p>无可用报文。抓包可能已关闭，或报文已过期、超出大小限制。</p>",null,"完成");
+  const summary=`<p>${html(row.name)} · ${html(row.model || row.requestModel || "模型未知")} · ${html(httpLabel(row))} · 总耗时 ${row.latency} ms · TTFT ${row.firstTokenMs??"—"} ms</p>`;
+  const hint = row.insufficientBalance ? "<p>上游返回余额不足，请检查该线路的账户余额或 API Key 可用额度。</p>" : "";
+  if(!packet)return openDialog("请求详情",summary+hint+"<p>无可用报文。抓包可能已关闭，或报文已过期、超出大小限制。</p>",null,"完成");
   const pretty=s=>{try{return JSON.stringify(JSON.parse(s),null,2)}catch{return s}};
-  openDialog("请求详情 · 已过滤常见凭据",summary+`<small>POST ${html(packet.url)}</small>
+  openDialog("请求详情 · 已过滤常见凭据",summary+hint+`<small>POST ${html(packet.url)}</small>
     <button type="button" id="packet-copy">复制脱敏 cURL</button>
     ${["incoming","outgoing","response"].map((k,i)=>`<details ${i===0?"open":""}><summary>${["原始请求","转换后请求","上游响应"+(packet.truncated?"（已截断）":"")][i]}</summary><pre>${html(pretty(packet[k]))}</pre></details>`).join("")}
     <div class="fields"><label>重放到另一条线路<select id="packet-target"><option value="">请选择线路</option>${routes.map(l=>`<option value="${attr(l.id)}">${html(l.name)}</option>`).join("")}</select></label>
@@ -977,9 +997,12 @@ function settingsView() {
     <label>监听地址<input name="address" value="${attr(config.listenAddress)}" required></label>
     <label>监听端口<input type="number" name="port" min="1024" max="65535" required value="${config.listenPort}"></label>
     <label>失败重试次数<input type="number" name="retries" min="0" max="20" required value="${prefs.retries}"></label>
+    <label class="switch toggle full"><input name="singleLineBreaker" type="checkbox" role="switch" ${checked(prefs.singleLineBreaker !== false)}>关闭自动故障转移时仍启用熔断保护</label>
+    <small class="muted full">取消勾选并保存后，未开启故障转移的客户端将直接重试指定线路，不再因连续失败而冷却。开启故障转移时始终保留熔断保护。</small>
     <label>连续失败熔断阈值<input type="number" name="circuitFailures" min="1" max="100" required value="${prefs.circuitFailures}"></label>
     <label>熔断冷却（秒）<input type="number" name="circuitCooldown" min="1" max="86400" required value="${prefs.circuitCooldown}"></label>
     <label>主线路探活间隔（秒）<input type="number" name="probeInterval" min="5" max="3600" required value="${prefs.probeInterval}"></label>
+    <small class="muted full">主线冷却时按探活间隔发送轻量请求，成功后提前恢复。探活可能产生少量上游费用，手动重试不会重发原对话。</small>
     <label class="full">故障转移状态码<input name="failoverStatuses" value="${prefs.failoverStatuses.join(", ")}" placeholder="429, 500, 502, 503, 504"></label>
     <label class="switch toggle full"><input name="failoverTimeout" type="checkbox" role="switch" ${checked(prefs.failoverTimeout)}>请求超时触发故障转移</label>
     <label class="full">请求抓包 · 仅保留在内存中（可能含代码和对话）<select id="capture-limit">${[0,20,50,100,200].map(n=>`<option value="${n}" ${selected(captureLimit,n)}>${n?"最近 "+n+" 条":"关闭并清空"}</option>`).join("")}</select></label>
@@ -1385,7 +1408,7 @@ $("view").addEventListener("submit", (event) => {
   delete values.dailyUsd;
   delete values.requestsPerMinute;
   for (const key of ["retries", "probeInterval", "port", "circuitFailures", "circuitCooldown"]) values[key] = Number(values[key]);
-  for (const key of ["tray", "login", "failoverTimeout"]) values[key] = Boolean(values[key]);
+  for (const key of ["tray", "login", "failoverTimeout", "singleLineBreaker"]) values[key] = Boolean(values[key]);
   const statuses = values.failoverStatuses.trim();
   if (statuses && !/^\d{3}(?:[\s,，]+\d{3})*$/.test(statuses)) {
     notice("请填写逗号分隔的三位数 HTTP 状态码。");
@@ -1460,10 +1483,17 @@ $("view").addEventListener("click", (event) => {
     case "view-routes": setView("routes"); break;
     case "view-logs": setView("logs"); break;
     case "split-rules": openSplit(); break;
+    case "retry-primary":
+      change(async () => {
+        const result = await invoke("z_retry_primary", { app, id });
+        if (result.outcome === "healthy") toast(`${line.name} 已恢复，回到客户端继续即可。`);
+        else notice(`${line.name} 重试失败 · ${result.status ? httpLabel(result) : result.error || "无法连接"}。未切换线路。`);
+      });
+      break;
     case "reset-breaker":
       change(async () => {
         await invoke("z_reset_breaker", { app, id });
-        delete probes[id];
+        delete probes[lineKey(app, id)];
       });
       break;
     case "refresh-balance": change(() => invoke("z_refresh_balance", { app, id })); break;

@@ -548,6 +548,7 @@ impl RequestForwarder {
 pub(super) async fn upstream_error(
     response: ProxyResponse,
     deadline: Option<tokio::time::Instant>,
+    secrets: &[String],
 ) -> Result<ProxyError, ProxyError> {
     let status_code = response.status().as_u16();
     // 错误响应同样可能被上游压缩（content-encoding）。reqwest 未启用任何
@@ -572,7 +573,11 @@ pub(super) async fn upstream_error(
         }
         None => raw.to_vec(),
     };
-    let body_text = String::from_utf8(decoded).ok();
+    // A gateway can echo its credential in an error message. Scrub before
+    // the body reaches either the request log or the client.
+    let body_text = String::from_utf8(decoded)
+        .ok()
+        .map(|body| crate::redact_known_secrets(&body, secrets));
 
     Ok(ProxyError::UpstreamError {
         status: status_code,

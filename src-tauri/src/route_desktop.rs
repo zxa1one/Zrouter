@@ -757,6 +757,7 @@ pub fn run() {
             z_toggle_failover,
             routing::z_split,
             routing::z_reset_breaker,
+            monitor::z_retry_primary,
             balance::z_refresh_balance,
             z_client_dir,
             z_save_client,

@@ -5065,7 +5065,7 @@ mod bookkeeping {
             futures::stream::pending::<Result<Bytes, std::io::Error>>(),
         );
         let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
-        let err = upstream_error(stalled, Some(deadline))
+        let err = upstream_error(stalled, Some(deadline), &[])
             .await
             .expect_err("stalled error body must time out at deadline");
         assert!(matches!(err, ProxyError::Timeout(_)), "{err:?}");

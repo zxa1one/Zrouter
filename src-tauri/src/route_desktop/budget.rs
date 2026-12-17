@@ -301,12 +301,6 @@ pub(super) fn status(db: &Database) -> Result<Status, AppError> {
     status_at(&conn, now_ms())
 }
 
-pub(super) fn daily_limit_reached(db: &Database) -> Result<bool, AppError> {
-    Ok(status(db)?
-        .blocked
-        .is_some_and(|block| matches!(block.reason, Reason::DailySpend)))
-}
-
 fn admit(db: &Database, now: i64) -> Result<Option<(Block, bool)>, AppError> {
     let mut conn = lock_conn!(db.conn);
     let tx = conn.transaction().map_err(database_error)?;

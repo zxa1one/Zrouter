@@ -57,6 +57,7 @@ pub(super) struct ProbeResult {
     request_url: Option<String>,
     model: Option<String>,
     error: Option<String>,
+    insufficient_balance: bool,
 }
 
 impl ProbeResult {
@@ -69,6 +70,7 @@ impl ProbeResult {
             request_url: None,
             model: None,
             error: Some(error),
+            insufficient_balance: false,
         }
     }
 }
@@ -265,6 +267,7 @@ async fn probe_upstream(
     };
     let result = request.send().await;
     let latency = start.elapsed().as_millis() as u64;
+    let mut insufficient_balance = false;
     let (outcome, status, error) = match result {
         Ok(response) if model.is_empty() => ("reachable", Some(response.status().as_u16()), None),
         Ok(response) if response.status().is_success() => {
@@ -272,7 +275,8 @@ async fn probe_upstream(
         }
         Ok(response) => {
             let status = response.status().as_u16();
-            let error = upstream::error_excerpt(response, &line.key, 200).await;
+            let (error, balance_error) = upstream::error_excerpt(response, &line.key, 200).await;
+            insufficient_balance = balance_error;
             ("failed", Some(status), Some(error))
         }
         Err(error) => (
@@ -292,6 +296,7 @@ async fn probe_upstream(
         request_url: Some(upstream::safe_url(&target, &line.key)),
         model: (!model.is_empty()).then(|| upstream::safe_text(model, &line.key)),
         error,
+        insufficient_balance,
     })
 }
 
@@ -541,6 +546,16 @@ pub(super) async fn recover_primary(
     state: &AppState,
     app: &AppType,
 ) -> Result<Option<(String, ProbeResult)>, String> {
+    check_primary(state, app, None).await
+}
+
+// A manual retry must target the exact selected primary, even if the UI is stale.
+pub(super) async fn check_primary(
+    state: &AppState,
+    app: &AppType,
+    manual: Option<&str>,
+) -> Result<Option<(String, ProbeResult)>, String> {
+    let revision = state.db.route_revision(app);
     let mode = controller::app_mode_view(state, app)?;
     let Some(id) = control::preferred_primary(&state.db, app) else {
         return Ok(None);
@@ -555,7 +570,11 @@ pub(super) async fn recover_primary(
         return Ok(None);
     }
 
+    if manual.is_some_and(|wanted| wanted != id) {
+        return Err("主线路已改变，请刷新后重试。".into());
+    }
     let switched_away = current.is_some_and(|active| active != id);
+    let config = state.db.get_proxy_config_for_app(app).await?;
     let desktop = super::routing::enabled(&state.db, app);
     let router = state.proxy_service.provider_router().await;
     let circuit = if let Some(router) = router.as_ref().filter(|_| desktop) {
@@ -565,29 +584,38 @@ pub(super) async fn recover_primary(
     };
     use crate::proxy::circuit_breaker::CircuitState;
     match circuit.map(|circuit| circuit.state) {
-        Some(CircuitState::Open) => return Ok(None),
+        Some(CircuitState::Open) => {
+            // Do not start a paid heartbeat immediately after the breaker trips.
+            let elapsed = u64::from(config.circuit_timeout_seconds)
+                .saturating_sub(circuit.unwrap().remaining_seconds);
+            if manual.is_none()
+                && elapsed < u64::from(control::Preferences::read(&state.db)?.probe_interval)
+            {
+                return Ok(None);
+            }
+        }
         Some(CircuitState::HalfOpen) => {}
-        _ if !switched_away
-            || !state
-                .db
-                .get_proxy_config_for_app(app)
-                .await?
-                .auto_failover_enabled =>
-        {
-            return Ok(None);
+        _ if manual.is_some() || !switched_away || !config.auto_failover_enabled => {
+            return Ok(None)
         }
         _ => {}
     }
-    let revision = state.db.route_revision(app);
     let provider = load_line(&state.db, app, &id)?;
     let global = state.db.get_global_proxy_config().await?;
     if !can_probe_model(app, &provider)
-        || (desktop && super::budget::daily_limit_reached(&state.db)?)
+        || (desktop && super::budget::status(&state.db)?.blocked.is_some())
     {
         return Ok(None);
     }
     let permit = if let Some(router) = router.as_ref().filter(|_| desktop) {
-        let permit = router.allow_provider_request(&id, app).await;
+        let permit = if circuit.is_some_and(|c| c.state == CircuitState::Open) {
+            let Some(permit) = router.reserve_cooldown_probe(app, &id).await else {
+                return Ok(None);
+            };
+            permit
+        } else {
+            router.allow_provider_request(&id, app).await
+        };
         if !permit.allowed {
             return Ok(None);
         }
@@ -595,17 +623,35 @@ pub(super) async fn recover_primary(
     } else {
         None
     };
+    if state.db.route_revision(app) != revision || !control::is_attached(app) {
+        return Ok(None);
+    }
     let result = probe(app, &provider, &global).await;
+    if state.db.route_revision(app) != revision || !control::is_attached(app) {
+        return Ok(None);
+    }
     if let Some((router, permit)) = router.as_ref().zip(permit.as_ref()) {
         router
-            .settle_attempt(&id, app, Some(permit), result.outcome == "healthy", None)
+            .settle_attempt(
+                &id,
+                app,
+                Some(permit),
+                result.outcome == "healthy",
+                result.status,
+                None,
+            )
             .await?;
     }
 
-    if switched_away && result.outcome == "healthy" {
+    if switched_away && config.auto_failover_enabled && result.outcome == "healthy" {
         let _guard = LIFECYCLE.lock().await;
         if control::preferred_primary(&state.db, app).as_ref() == Some(&id)
             && state.db.route_revision(app) == revision
+            && state
+                .db
+                .get_proxy_config_for_app(app)
+                .await?
+                .auto_failover_enabled
         {
             if !desktop {
                 state
@@ -635,6 +681,29 @@ pub(super) async fn recover_primary(
         }
     }
     Ok(Some((id, result)))
+}
+
+#[tauri::command]
+pub(super) async fn z_retry_primary(
+    state: State<'_, AppState>,
+    cache: State<'_, ProbeCache>,
+    app: String,
+    id: String,
+) -> Result<ProbeResult, String> {
+    let app = client(&app)?;
+    if super::budget::status(&state.db)?.blocked.is_some() {
+        return Err("已触发本地安全限额，未发送探活请求。".into());
+    }
+    let (_, result) = check_primary(&state, &app, Some(&id))
+        .await?
+        .ok_or("未重试。请确认该主线仍在熔断、已配置模型且没有正在进行的探活。")?;
+    cache
+        .store(BTreeMap::from([(
+            line_key(app.as_str(), &id),
+            result.clone(),
+        )]))
+        .await;
+    Ok(result)
 }
 
 pub(super) fn start(handle: AppHandle, state: AppState) {
@@ -858,12 +927,13 @@ pub(super) fn query_logs(db: &Database, f: Filters) -> Result<Value, String> {
                'request' AS event, p.status_code, p.latency_ms, p.request_model, p.model,
                {fresh_input} AS input, p.output_tokens AS output, p.cache_read_tokens AS cache_read,
                p.cache_creation_tokens AS cache_creation, p.reasoning_tokens AS reasoning,
-               p.total_cost_usd AS cost, p.pricing_known, p.request_id AS event_id, p.first_token_ms
+               p.total_cost_usd AS cost, p.pricing_known, p.request_id AS event_id, p.first_token_ms,
+               CASE WHEN p.status_code >= 400 THEN p.error_message END AS failure
         FROM proxy_request_logs p LEFT JOIN providers v ON p.provider_id=v.id AND p.app_type=v.app_type
         WHERE p.created_at >= ?7 AND COALESCE(p.data_source,'proxy')='proxy'
         UNION ALL
         SELECT created_at, app_type, provider_id, provider_name, format, event, status_code, latency_ms,
-               NULL, NULL, 0, 0, 0, 0, 0, '0', NULL, 'event-' || seq, NULL
+               NULL, NULL, 0, 0, 0, 0, 0, '0', NULL, 'event-' || seq, NULL, NULL
         FROM zrouter_events WHERE ?4 AND created_at >= ?7
     ");
     const FILTER: &str = "WHERE (?1 = '' OR app_type = ?1) AND (?2 = '' OR provider_id = ?2) AND (?3 = 0 OR status_code = ?3)";
@@ -895,6 +965,8 @@ pub(super) fn query_logs(db: &Database, f: Filters) -> Result<Value, String> {
             "reasoning": row.get::<_, u64>(14)?, "cost": row.get::<_, String>(15)?,
             "pricingKnown": row.get::<_, Option<bool>>(16)?, "eventId": row.get::<_, String>(17)?,
             "firstTokenMs": row.get::<_, Option<u64>>(18)?,
+            "insufficientBalance": row.get::<_, Option<String>>(19)?.as_deref()
+                .is_some_and(crate::proxy::error_mapper::insufficient_balance),
         }))
     }).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
     let mut statement = conn.prepare(&format!(

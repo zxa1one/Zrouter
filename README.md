@@ -1,19 +1,25 @@
-# Zrouter v1.1.0
+# Zrouter v1.1.2
 
 **测的是你选中的 API 线路。比的是分词、协议、输出边界和可自动判分的能力。**
 
 Zrouter 是面向 Windows 与 macOS 的本地 AI API 路由器，基于 CC Switch 的 Rust 路由内核。它可以接管 Claude Code、Codex CLI、Gemini CLI，也可以在完全不接管客户端的情况下单独鉴定第三方线路宣称的模型。
 
-[v1.1.0 发布说明](https://github.com/zxa1one/Zrouter/releases/tag/v1.1.0) · [历史版本](https://github.com/zxa1one/Zrouter/releases) · [模型鉴真怎么做](#模型鉴真) · [源码与打包](#源码与打包)
+[v1.1.2 发布说明](https://github.com/zxa1one/Zrouter/releases/tag/v1.1.2) · [历史版本](https://github.com/zxa1one/Zrouter/releases) · [模型鉴真怎么做](#模型鉴真) · [源码与打包](#源码与打包)
 
 | 平台 | 安装包 |
 | --- | --- |
-| Windows 10 / 11 · x64 | [下载 Windows 安装程序](https://github.com/zxa1one/Zrouter/releases/download/v1.1.0/Zrouter-1.1.0-windows-x64-setup.exe)，使用 Microsoft Edge WebView2 |
-| macOS 12+ · Apple Silicon | [下载 macOS DMG](https://github.com/zxa1one/Zrouter/releases/download/v1.1.0/Zrouter-1.1.0-macos-arm64.dmg) |
+| Windows 10 / 11 · x64 | [下载 Windows 安装程序](https://github.com/zxa1one/Zrouter/releases/download/v1.1.2/Zrouter-1.1.2-windows-x64-setup.exe)，使用 Microsoft Edge WebView2 |
+| macOS 12+ · Apple Silicon | [下载 macOS DMG](https://github.com/zxa1one/Zrouter/releases/download/v1.1.2/Zrouter-1.1.2-macos-arm64.dmg) |
 
 Windows 安装包按当前用户安装。托盘入口位于任务栏通知区，macOS 入口位于菜单栏。
 
-[SHA-256 校验清单](https://github.com/zxa1one/Zrouter/releases/download/v1.1.0/SHA256SUMS.txt) · Windows 安装包未签名，macOS 应用使用 ad hoc 签名，未经 Apple 公证。升级前请先断开接管并退出旧版。
+[SHA-256 校验清单](https://github.com/zxa1one/Zrouter/releases/download/v1.1.2/SHA256SUMS.txt) · Windows 安装包未签名，macOS 应用使用 ad hoc 签名，未经 Apple 公证。升级前请先断开接管并退出旧版。
+
+## v1.1.2 更新
+
+- **区分余额不足和权限错误**。上游明确返回 `insufficient balance` 或「余额不足」时，Codex、实时日志、请求详情、测速及模型列表拉取会给出中文提示。普通 HTTP 403 和笼统的 `billing_error` 保留原有原因。遇到余额提示，请检查上游账户余额和当前 API Key 的额度。
+- **更容易判断主线路何时恢复**。控制中心与线路页显示熔断原因、失败次数和剩余冷却时间。点击「强制重试当前线路」可发送一次轻量探活。关闭自动故障转移时，可单独设置是否保留熔断保护。
+- **代理报错和脱敏**。本地代理提示统一使用 Zrouter 名称。上游 HTTP 错误正文写入请求日志前会过滤已知的长密钥。日志列表仅接收余额不足标记，错误详情按需查看。
 
 ## v1.1.0 更新
 
@@ -63,7 +69,11 @@ Windows 安装包按当前用户安装。托盘入口位于任务栏通知区，
 
 ## 熔断与模型分流
 
-在「本地路由服务设置」设置连续失败阈值和冷却秒数，默认 3 次、180 秒。启用自动故障转移后，冷却中的线路会被跳过。冷却结束后，真实请求和后台探活共享一个半开放行名额。成功后恢复该线路的优先级，失败则重新冷却。控制中心和线路页显示倒计时，也可手动解除。点击路由助手或「线路测速」可手动探活。探活填写了上游模型时会发送简短生成请求，可能产生上游费用。主线路未填写模型时，半开探测由真实请求完成。
+在「本地路由服务设置」设置连续失败阈值和冷却秒数，默认 3 次、180 秒。「关闭自动故障转移时仍启用熔断保护」，默认开启。若希望连续失败后仍继续向指定线路发送请求，取消勾选并保存。此选项对关闭自动故障转移的客户端生效，不改变主线、模型或显式分流规则。
+
+- 主线冷却时，若已配置模型且未触发本地限额，后台按探活间隔检查恢复情况。成功即可提前解除，失败不延长原冷却。冷却结束后，真实请求与后台探活共享一个半开放行名额。
+- 控制中心和线路页可点击「强制重试当前线路」，只向该主线路的配置模型发送一条轻量请求，可能计费，不会重放对话。恢复后回到客户端继续。也可用「立即解除熔断」手动重置。
+- 本地熔断 503 会给出触发线路、连续失败次数、剩余冷却和故障转移状态。最近的 HTTP 状态码可能来自本机连接错误的映射。
 
 在「线路与备用队列」的线路编辑器添加模型映射，例如 `claude-3-5-haiku* → deepseek-chat`。`* → @default` 使用当前线路的默认模型。精确规则优先，通配规则按匹配文字长度排序。页面上方的「按模型分流」用客户端发起的模型名选择线路，再应用那条线路自己的映射。可将 `*haiku*`、`*mini*` 或 `*flash*` 指向低价线路，也可选择使用兼容协议的回环端点。匹配不到规则时沿用主线路。
 

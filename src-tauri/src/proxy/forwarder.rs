@@ -564,7 +564,7 @@ impl RequestForwarder {
         if self.desktop_routing || permit.is_some_and(|permit| permit.used_half_open_permit) {
             if let Err(error) = self
                 .router
-                .settle_attempt(provider_id, app_type, permit, true, None)
+                .settle_attempt(provider_id, app_type, permit, true, None, None)
                 .await
             {
                 log::warn!("[{app_type}] 写入线路成功状态失败: {error}");
@@ -785,6 +785,7 @@ impl RequestForwarder {
                 app_type,
                 permit,
                 false,
+                Some(super::error_mapper::map_proxy_error_to_status(error)),
                 Some(error.to_string()),
             )
             .await;
@@ -2823,7 +2824,7 @@ impl RequestForwarder {
         // named field and retry the same route once before normal response handling.
         if let Some((mut retry_body, retry_headers)) = optional_param_retry {
             if matches!(response.status().as_u16(), 400 | 422) {
-                let err = upstream_error(response, request_deadline).await?;
+                let err = upstream_error(response, request_deadline, &log_secrets).await?;
                 let field = match &err {
                     ProxyError::UpstreamError { status, body } => {
                         rejected_optional_sampling_param(*status, body.as_deref())
@@ -2908,7 +2909,7 @@ impl RequestForwarder {
             }
             Ok((response, resolved_claude_api_format, outbound_model))
         } else {
-            Err(upstream_error(response, request_deadline).await?)
+            Err(upstream_error(response, request_deadline, &log_secrets).await?)
         }
     }
 

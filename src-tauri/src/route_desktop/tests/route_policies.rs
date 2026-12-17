@@ -440,6 +440,78 @@ async fn gemini_model_in_url_is_split_and_rewritten_and_usage_includes_thoughts(
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
+async fn codex_balance_error_reaches_client_and_log_without_credentials() {
+    let _home = crate::test_support::TempUserHome::new();
+    crate::settings::reload_settings().unwrap();
+    let state = desktop_state().await;
+    let app = AppType::Codex;
+    let (upstream, task) = serve(Router::new().route(
+        "/v1/responses",
+        post(|| async {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error":{
+                    "type":"billing_error", "message":"insufficient balance for fixture-key"
+                }})),
+            )
+        }),
+    ))
+    .await;
+    line(
+        &state,
+        &app,
+        "fixture-primary",
+        upstream,
+        "openai_responses",
+        "fixture-codex-model",
+    );
+    attach(&state, &app, "fixture-primary").await.unwrap();
+    let response = http()
+        .post(route_url(&state, "/v1/responses").await)
+        .bearer_auth("PROXY_MANAGED")
+        .json(&json!({"model":"fixture-codex-model","input":"ping","stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body: Value = response.json().await.unwrap();
+    let message = body["error"]["message"].as_str().unwrap();
+    for item in [
+        "Zrouter",
+        "线路余额不足",
+        "fixture-primary",
+        "fixture-codex-model",
+        "HTTP 403",
+        "insufficient balance",
+    ] {
+        assert!(message.contains(item), "{message}");
+    }
+    assert!(!message.contains("CC Switch"));
+    assert!(!body.to_string().contains("fixture-key"));
+    assert_eq!(body["error"]["type"], "billing_error");
+    assert_eq!(body["error"]["upstream_status"], 403);
+    let logs = monitor::query_logs(&state.db, monitor::Filters::default()).unwrap();
+    assert_eq!(logs["rows"][0]["insufficientBalance"], true);
+    assert!(!logs.to_string().contains("fixture-key"));
+    let stored: String = state
+        .db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT error_message FROM proxy_request_logs WHERE status_code=403",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(stored.contains("insufficient balance"));
+    assert!(!stored.contains("fixture-key"));
+    restore_and_stop(&state).await.unwrap();
+    task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
 async fn settled_stream_cost_uses_request_rates_and_blocks_after_log_clear() {
     let _home = crate::test_support::TempUserHome::new();
     crate::settings::reload_settings().unwrap();
@@ -657,4 +729,153 @@ async fn simultaneous_coding_requests_obey_the_local_rolling_minute_limit() {
     assert_eq!(hits.load(Ordering::SeqCst), 3);
     restore_and_stop(&state).await.unwrap();
     task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+async fn single_route_cooldown_reports_cause_and_allows_only_targeted_recovery() {
+    let _home = crate::test_support::TempUserHome::new();
+    crate::settings::reload_settings().unwrap();
+    let state = desktop_state().await;
+    let app = AppType::Codex;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let status = Arc::new(AtomicUsize::new(502));
+    let (upstream, server) = serve(Router::new().route(
+        "/v1/responses",
+        post({
+            let hits = hits.clone();
+            let status = status.clone();
+            move |Json(body): Json<Value>| {
+                let hits = hits.clone();
+                let status = status.clone();
+                async move {
+                    let index = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    assert_eq!(body["model"], "upstream-model");
+                    (
+                        StatusCode::from_u16(status.load(Ordering::SeqCst) as u16).unwrap(),
+                        Json(responses(
+                            &body["model"],
+                            "primary",
+                            index,
+                            json!({"input_tokens":4,"output_tokens":3}),
+                        )),
+                    )
+                }
+            }
+        }),
+    ))
+    .await;
+    line(
+        &state,
+        &app,
+        "fixture-primary",
+        upstream,
+        "openai_responses",
+        "upstream-model",
+    );
+    let mut config = state.db.get_proxy_config_for_app(&app).await.unwrap();
+    let mut prefs = control::Preferences::default();
+    config.auto_failover_enabled = false;
+    prefs.apply_circuit(&mut config);
+    state
+        .db
+        .update_proxy_config_for_app(config.clone())
+        .await
+        .unwrap();
+    state
+        .db
+        .set_setting("zrouter.primary.codex", "fixture-primary")
+        .unwrap();
+    attach(&state, &app, "fixture-primary").await.unwrap();
+    let router = state.proxy_service.provider_router().await.unwrap();
+    let url = route_url(&state, "/v1/responses").await;
+    let http = http();
+    for _ in 0..3 {
+        assert_eq!(send_codex(&http, &url).await.status(), 502);
+    }
+    let refusal = send_codex(&http, &url).await;
+    assert_eq!(refusal.status(), 503);
+    let message = refusal.text().await.unwrap();
+    for expected in [
+        "fixture-primary",
+        "连续失败 3 次",
+        "最近 HTTP 502",
+        "剩余冷却",
+        "自动故障转移未开启",
+    ] {
+        assert!(message.contains(expected), "{message}");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    assert!(monitor::check_primary(&state, &app, Some("backup"))
+        .await
+        .is_err());
+    let permit = router.reserve_cooldown_probe(&app, "fixture-primary").await.unwrap();
+    assert!(monitor::check_primary(&state, &app, Some("fixture-primary"))
+        .await
+        .unwrap()
+        .is_none());
+    drop(permit);
+    assert!(monitor::check_primary(&state, &app, Some("fixture-primary"))
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        router.circuits(&app).await["fixture-primary"].state,
+        CircuitState::Open
+    );
+    status.store(200, Ordering::SeqCst);
+    assert!(monitor::check_primary(&state, &app, Some("fixture-primary"))
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        router.circuits(&app).await["fixture-primary"].state,
+        CircuitState::Closed
+    );
+    assert_eq!(send_codex(&http, &url).await.status(), 200);
+    status.store(502, Ordering::SeqCst);
+    for _ in 0..3 {
+        assert_eq!(send_codex(&http, &url).await.status(), 502);
+    }
+    state
+        .db
+        .set_setting("zrouter.desktop", r#"{"probeInterval":5}"#)
+        .unwrap();
+    assert!(monitor::recover_primary(&state, &app)
+        .await
+        .unwrap()
+        .is_none());
+    tokio::time::sleep(Duration::from_millis(5050)).await;
+    status.store(200, Ordering::SeqCst);
+    assert!(monitor::recover_primary(&state, &app)
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        router.circuits(&app).await["fixture-primary"].state,
+        CircuitState::Closed
+    );
+    status.store(502, Ordering::SeqCst);
+    for _ in 0..3 {
+        assert_eq!(send_codex(&http, &url).await.status(), 502);
+    }
+    prefs.single_line_breaker = false;
+    prefs.apply_circuit(&mut config);
+    router.update_app_configs(&app, (&config).into()).await;
+    for _ in 0..5 {
+        assert_eq!(send_codex(&http, &url).await.status(), 502);
+    }
+    assert_eq!(
+        router.circuits(&app).await["fixture-primary"].state,
+        CircuitState::Closed
+    );
+    config.auto_failover_enabled = true;
+    prefs.apply_circuit(&mut config);
+    assert_eq!(config.circuit_failure_threshold, 3);
+    assert_eq!(
+        control::preferred_primary(&state.db, &app).as_deref(),
+        Some("fixture-primary")
+    );
+    restore_and_stop(&state).await.unwrap();
+    server.abort();
 }

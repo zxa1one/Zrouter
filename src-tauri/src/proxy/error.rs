@@ -38,8 +38,8 @@ pub enum ProxyError {
     #[error("无可用的Provider")]
     NoAvailableProvider,
 
-    #[error("所有供应商已熔断，无可用渠道")]
-    AllProvidersCircuitOpen,
+    #[error("{0}")]
+    AllProvidersCircuitOpen(String),
 
     #[error("未配置供应商")]
     NoProvidersConfigured,
@@ -74,7 +74,7 @@ pub enum ProxyError {
     CodexQuotaProtection(String),
 
     /// 「暂停使用官方登录」开着：Codex 不带官方登录，官方请求在本地拒绝。
-    #[error("已暂停使用 Codex 官方登录，官方请求不会发出。请在模型菜单换成第三方模型；官方额度恢复后，在 CC Switch 的 Codex 页面点「恢复官方登录」，然后重启 Codex。 (The Codex official login is paused, so official requests are not sent. Pick a third-party model in the model menu; once the official quota is back, click \"Resume official login\" on the Codex page in CC Switch, then restart Codex.)")]
+    #[error("Zrouter 已暂停使用 Codex 官方登录。请在模型菜单选择第三方模型，或恢复官方登录后重启 Codex。 (The Codex official login is paused. Pick a third-party model or resume official login and restart Codex.)")]
     CodexOfficialLoginPaused,
 
     #[error("内部错误: {0}")]
@@ -133,7 +133,7 @@ impl IntoResponse for ProxyError {
                     ProxyError::NoAvailableProvider => {
                         (StatusCode::SERVICE_UNAVAILABLE, self.to_string())
                     }
-                    ProxyError::AllProvidersCircuitOpen => {
+                    ProxyError::AllProvidersCircuitOpen(_) => {
                         (StatusCode::SERVICE_UNAVAILABLE, self.to_string())
                     }
                     ProxyError::NoProvidersConfigured => {

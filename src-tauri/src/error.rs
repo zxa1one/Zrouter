@@ -59,8 +59,8 @@ pub enum AppError {
     Database(String),
     #[error("OMO 配置文件不存在")]
     OmoConfigNotFound,
-    #[error("所有供应商已熔断，无可用渠道")]
-    AllProvidersCircuitOpen,
+    #[error("{0}")]
+    AllProvidersCircuitOpen(String),
     #[error("未配置供应商")]
     NoProvidersConfigured,
 }
@@ -181,7 +181,7 @@ mod tests {
             AppError::localized("k", "中文", "english"),
             AppError::Database("d".into()),
             AppError::OmoConfigNotFound,
-            AppError::AllProvidersCircuitOpen,
+            AppError::AllProvidersCircuitOpen("测试熔断".into()),
             AppError::NoProvidersConfigured,
         ]
     }

@@ -290,8 +290,8 @@ async fn send_http_request(config: &RequestConfig, timeout_secs: u64) -> Result<
         .map_err(|_| {
             AppError::localized(
                 "usage_script.self_forwarding_blocked",
-                "请求地址不能指向 CC Switch 自身代理端口",
-                "Request URL cannot target CC Switch's own proxy listener",
+                "请求地址不能指向 Zrouter 自身代理端口",
+                "Request URL cannot target Zrouter's own proxy listener",
             )
         })?;
     }

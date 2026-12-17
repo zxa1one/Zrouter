@@ -85,7 +85,11 @@ pub(super) fn safe_url(url: &Url, key: &str) -> String {
     safe_text(&crate::redact_url_for_log(url.as_str()), key)
 }
 
-pub(super) async fn error_excerpt(mut response: Response, key: &str, chars: usize) -> String {
+pub(super) async fn error_excerpt(
+    mut response: Response,
+    key: &str,
+    chars: usize,
+) -> (String, bool) {
     // Redact before truncating so an echoed key crossing the preview boundary is removed.
     const PREVIEW_BYTES: usize = 32 * 1024;
     let mut data = Vec::new();
@@ -96,7 +100,9 @@ pub(super) async fn error_excerpt(mut response: Response, key: &str, chars: usiz
             break;
         }
     }
-    excerpt(&String::from_utf8_lossy(&data), key, chars)
+    let body = String::from_utf8_lossy(&data);
+    let balance_error = crate::proxy::error_mapper::insufficient_balance(&body);
+    (excerpt(&body, key, chars), balance_error)
 }
 
 pub(super) fn excerpt(text: &str, key: &str, limit: usize) -> String {

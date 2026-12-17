@@ -424,3 +424,10 @@ nav button:enabled:hover,
 #dialog[data-layout=packet] pre {max-height:210px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
 #dialog[data-layout=packet] summary {cursor:pointer;padding:6px 0}
 #dialog[data-layout=packet] small {overflow-wrap:anywhere}
+
+.primary-panel .breaker-strip {flex-wrap:wrap;gap:6px}
+.breaker-strip .cluster {flex-wrap:wrap;gap:6px}
+.breaker-strip small {color:var(--amber-ink);font-size:11px}
+.breaker-strip button {font-size:11px;padding:4px 7px}
+button.breaker-retry {background:var(--button-fill);border-color:var(--accent-line);color:white}
+.route-list .queue-row:has(.breaker-retry) > .cluster {flex-wrap:wrap;max-width:310px;justify-content:flex-end}

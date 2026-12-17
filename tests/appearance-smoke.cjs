@@ -34,11 +34,12 @@ function fixture() {
     calls.push([name,args]);
     switch (name) {
       case "z_desktop": return {
-        version:"1.1.0", clients, preferences:{ selected:{ claude:true }, retries:3, failoverStatuses:[503,429], tray:true },
+        version:"1.1.2", clients, preferences:{ selected:{ claude:true }, retries:3, circuitFailures:3, circuitCooldown:180, probeInterval:30, failoverStatuses:[503,429], tray:true },
         probes: request ? {} : {"claude/main":{outcome:"failed", status:403, requestUrl:lines[0].endpoint + "/chat/completions", error:"Fixture: stream required"}},
         traffic: request ? {latest:metrics, lines:{"claude/main":{metrics, lastSuccessAt:new Date().toISOString()}}} : {lines:{}},
       };
-      case "route_overview": return { status, config:{ listenAddress:"127.0.0.1", listenPort:15722 }, failover:true };
+      case "z_retry_primary": window.test.tripped=false;return {outcome:"healthy",status:200};
+      case "route_overview": return { circuits:window.test.tripped ? {main:{state:"open",remainingSeconds:126,failures:3}} : {}, status, config:{ listenAddress:"127.0.0.1", listenPort:15722 }, failover:true };
       case "route_lines": return args.app === "claude" ? (request?[...lines,{...lines[0],id:"second",name:"备用"}]:lines) : [];
       case "get_failover_queue": case "z_authenticity_baselines": return [];
       case "z_run_authenticity": return {
@@ -61,6 +62,10 @@ function fixture() {
       case "z_logs": return { stats, trend:[], savings:{cache:0.005,cacheCount:2}, quality:[{app:"claude",id:"main",hour:0,count:10,ok:6,limited:2,errors:2,ms:500}], rows:request ? [{
         eventId:String(request), event:"request", app:"claude", providerId:"main", name:lines[0].name,
         status:200, time:Math.floor(Date.now()/1000), latency:145, firstTokenMs:45, output:5, format:"openai_chat", cost:"0"
+      }, {
+        eventId:"balance", event:"request", app:"claude", providerId:"main", name:lines[0].name,
+        status:403, insufficientBalance:true, model:"test-model", time:Math.floor(Date.now()/1000)-5,
+        latency:120, format:"openai_chat", cost:"0"
       }] : [] };
       case "z_panel_data": return {running:true, port:15722, requests:8, cost:1.23, clients:[{
         app:"claude", attached:true, primary:"main", primaryName:lines[0].name, lines, latency:145,
@@ -352,6 +357,14 @@ const server = http.createServer(async (req,res) => {
     assert(await main.evalJS('document.querySelector(".client-panel h2").textContent === "启用路由时接管的客户端" && document.querySelectorAll(".client-grid .client-tile").length === 4 && document.querySelector(".client-grid [data-select=claude]").checked && document.querySelector(".client-grid .client-tile.active .pill").textContent === "已路由接管"'));
     assert(await main.evalJS('document.querySelector(".scope-bar button:not([hidden])").offsetHeight === 44 && document.querySelector(".scope-bar .client-mark img").offsetWidth === 20 && document.querySelector(".scope-status").textContent.includes("已接管")'));
     await click('[data-scope-id=claude]');
+    await main.evalJS("test.tripped=true; refresh()");
+    await until(()=>main.evalJS('document.querySelector(".breaker-strip")?.textContent.includes("126s")'));
+    assert(await main.evalJS('document.querySelector(".breaker-strip").textContent.includes("连续失败 3 次")'));
+    await navigate("routes");
+    assert(await main.evalJS('!!document.querySelector("[data-action=retry-primary]")'));
+    await navigate("dashboard");
+    await main.evalJS('document.querySelector("[data-action=retry-primary]").click()');
+    await until(()=>main.evalJS('!document.querySelector(".breaker-strip") && test.calls.some(([n,a])=>n==="z_retry_primary" && a.app==="claude" && a.id==="main")'));
     assert(await main.evalJS('document.querySelector(".probe-error").title.includes("HTTP 403") && document.querySelector(".probe-error").title.includes("stream required")'));
     await navigate("routes");
     await main.evalJS('test.addRequest(); refresh()');
@@ -361,8 +374,10 @@ const server = http.createServer(async (req,res) => {
     await main.evalJS('test.addRequest(); refresh()');
     await until(()=>main.evalJS('document.querySelector("#global-status.traffic-pulse") !== null'));
     await until(()=>main.evalJS('document.querySelector("[data-generation]").textContent === "74.5 tok/s" && document.querySelector("[data-ttft]").textContent === "4162 ms" && document.querySelector("[data-latency]").textContent === "16000 ms"'));
-    await main.evalJS('document.querySelector("[data-action=packet]").click()');
+    assert(await main.evalJS('document.querySelector(".live-rows [data-id=balance]").textContent.includes("HTTP 403 · 线路余额不足")'));
+    await main.evalJS('document.querySelector(".live-rows [data-id=balance]").click()');
     await until(()=>main.evalJS('!!document.querySelector("#packet-target")'));
+    assert(await main.evalJS('document.querySelector("dialog").textContent.includes("test-model · HTTP 403 · 线路余额不足") && document.querySelector("dialog").textContent.includes("API Key 可用额度")'));
     assert(await main.evalJS('!document.querySelector("#packet-target").value && document.querySelector("#packet-send").disabled'));
     await main.evalJS('(()=>{let t=document.querySelector("#packet-target");t.value="second";t.onchange()})()');
     assert(await main.evalJS('!document.querySelector("#packet-model").value && document.querySelector("#packet-send").disabled'));
@@ -382,6 +397,9 @@ const server = http.createServer(async (req,res) => {
     assert(await main.evalJS('document.querySelector("#scope-wrap").getBoundingClientRect().bottom < document.querySelector("#view .card").getBoundingClientRect().top'));
     await screen(main,"dark-compact");
     await navigate("settings");
+    assert(await main.evalJS('document.querySelector("[name=singleLineBreaker]").checked'));
+    await main.evalJS('document.querySelector("[name=singleLineBreaker]").click();document.querySelector("#settings-form").requestSubmit()');
+    await until(()=>main.evalJS('test.calls.some(([n,a])=>n==="z_settings" && a.values.singleLineBreaker===false)'));
     await main.evalJS('document.querySelector("#appearance-reduced").click()');
     await until(()=>menu.evalJS('document.documentElement.dataset.motion === "reduced"'));
     await main.evalJS('document.querySelector("[data-media-profile=dark]").click(); document.querySelector("[data-companion-kind=image]").click()');

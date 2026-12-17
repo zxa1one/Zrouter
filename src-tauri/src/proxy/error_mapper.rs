@@ -35,7 +35,7 @@ pub fn map_proxy_error_to_status(error: &ProxyError) -> u16 {
         ProxyError::NoAvailableProvider => 503,
 
         // 所有供应商已熔断：503 Service Unavailable
-        ProxyError::AllProvidersCircuitOpen => 503,
+        ProxyError::AllProvidersCircuitOpen(_) => 503,
 
         // 未配置供应商：503 Service Unavailable
         ProxyError::NoProvidersConfigured => 503,
@@ -61,11 +61,39 @@ pub fn map_proxy_error_to_status(error: &ProxyError) -> u16 {
     }
 }
 
+/// Only explicit balance errors qualify. HTTP 403 and billing_error also
+/// cover access policies, disabled billing and other unrelated failures.
+pub(crate) fn insufficient_balance(text: &str) -> bool {
+    fn matches_balance(value: &str) -> bool {
+        let normalized = value.to_ascii_lowercase().replace(['_', '-'], " ");
+        normalized.contains("insufficient balance")
+            || normalized.contains("balance is insufficient")
+            || normalized.contains("余额不足")
+    }
+
+    // Older request logs include this prefix before the upstream body.
+    let body = text
+        .strip_prefix("上游错误 (")
+        .and_then(|rest| rest.split_once("): "))
+        .map_or(text, |(_, body)| body);
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) else {
+        return matches_balance(body);
+    };
+    let error = parsed.get("error").unwrap_or(&parsed);
+    error.as_str().is_some_and(matches_balance)
+        || ["message", "detail", "type", "code"].iter().any(|field| {
+            error
+                .get(*field)
+                .and_then(|v| v.as_str())
+                .is_some_and(matches_balance)
+        })
+}
+
 /// 将 ProxyError 转换为用户友好的错误消息
 pub fn get_error_message(error: &ProxyError) -> String {
     match error {
         ProxyError::UpstreamError { status, body } => {
-            // 上游没给内容时要明说，否则用户会以为是 CC Switch 把错误内容吞了（#6895）
+            // 上游没给内容时要明说，否则用户会以为是 Zrouter 把错误内容吞了（#6895）
             let body = body
                 .as_deref()
                 .map(str::trim)
@@ -76,7 +104,7 @@ pub fn get_error_message(error: &ProxyError) -> String {
         ProxyError::Timeout(msg) => format!("请求超时: {msg}"),
         ProxyError::ForwardFailed(msg) => format!("转发失败: {msg}"),
         ProxyError::NoAvailableProvider => "无可用 Provider".to_string(),
-        ProxyError::AllProvidersCircuitOpen => "所有供应商已熔断，无可用渠道".to_string(),
+        ProxyError::AllProvidersCircuitOpen(detail) => detail.clone(),
         ProxyError::NoProvidersConfigured => "未配置供应商".to_string(),
         ProxyError::MaxRetriesExceeded => "所有 Provider 都失败，重试耗尽".to_string(),
         ProxyError::DatabaseError(msg) => format!("数据库错误: {msg}"),
@@ -88,6 +116,27 @@ pub fn get_error_message(error: &ProxyError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn balance_errors_require_explicit_evidence() {
+        for body in [
+            r#"上游错误 (403): {"error":{"type":"billing_error","message":"insufficient balance"}}"#,
+            r#"{"error":{"code":"insufficient_balance"}}"#,
+            "Insufficient Balance",
+            "账户余额不足",
+        ] {
+            assert!(insufficient_balance(body), "{body}");
+        }
+        for body in [
+            r#"{"error":{"type":"billing_error","message":"billing unavailable"}}"#,
+            r#"{"error":{"message":"Forbidden"},"request":"insufficient balance"}"#,
+            "permission denied",
+            "insufficient permissions",
+            "rate limit exceeded",
+        ] {
+            assert!(!insufficient_balance(body), "{body}");
+        }
+    }
 
     #[test]
     fn test_map_upstream_error() {

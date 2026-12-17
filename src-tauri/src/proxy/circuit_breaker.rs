@@ -75,6 +75,9 @@ impl Default for CircuitBreakerConfig {
 pub struct CircuitSnapshot {
     pub state: CircuitState,
     pub remaining_seconds: u64,
+    pub failures: u32,
+    pub last_status: Option<u16>,
+    pub probing: bool,
 }
 
 pub struct CircuitBreaker {
@@ -88,6 +91,8 @@ struct Circuit {
     opened_at: Option<Instant>,
     generation: u64,
     probe_in_flight: bool,
+    trip_failures: u32,
+    last_status: Option<u16>,
     consecutive_failures: u32,
     consecutive_successes: u32,
     total_requests: u32,
@@ -113,13 +118,15 @@ impl Circuit {
             self.consecutive_failures = 0;
         }
         if state == CircuitState::Closed {
+            self.trip_failures = 0;
+            self.last_status = None;
             self.total_requests = 0;
             self.failed_requests = 0;
         }
     }
 
     fn advance(&mut self, label: &str) {
-        if self.state == CircuitState::Open && self.remaining().is_zero() {
+        if self.state == CircuitState::Open && !self.probe_in_flight && self.remaining().is_zero() {
             self.transition(CircuitState::HalfOpen);
             log::info!(
                 "[{}] 熔断器 [{label}] Open → HalfOpen",
@@ -129,7 +136,7 @@ impl Circuit {
     }
 
     fn record(&mut self, success: bool, label: &str) {
-        if self.state == CircuitState::Open {
+        if self.config.failure_threshold == 0 || self.state == CircuitState::Open {
             return;
         }
         self.total_requests = self.total_requests.saturating_add(1);
@@ -164,6 +171,9 @@ impl Circuit {
         } else {
             return;
         };
+        if self.state == CircuitState::Closed {
+            self.trip_failures = self.consecutive_failures;
+        }
         self.transition(CircuitState::Open);
         log::warn!("[{code}] 熔断器 [{label}] → Open");
     }
@@ -197,12 +207,21 @@ impl CircuitAttempt {
         Arc::ptr_eq(&self.breaker, breaker)
     }
 
-    pub(crate) fn record(&self, success: bool) -> bool {
+    pub(crate) fn record(&self, success: bool, status: Option<u16>) -> bool {
         let mut circuit = self.breaker.inner.lock().unwrap();
         if circuit.generation != self.generation {
             return false;
         }
-        circuit.record(success, &self.breaker.label);
+        if self.probe && circuit.state == CircuitState::Open {
+            if success {
+                circuit.transition(CircuitState::Closed);
+            }
+        } else {
+            if !self.probe {
+                circuit.last_status = status;
+            }
+            circuit.record(success, &self.breaker.label);
+        }
         true
     }
 }
@@ -227,6 +246,8 @@ impl CircuitBreaker {
                 opened_at: None,
                 generation: 0,
                 probe_in_flight: false,
+                trip_failures: 0,
+                last_status: None,
                 consecutive_failures: 0,
                 consecutive_successes: 0,
                 total_requests: 0,
@@ -242,11 +263,11 @@ impl CircuitBreaker {
     }
 
     pub async fn update_config(&self, config: CircuitBreakerConfig) {
-        self.inner.lock().unwrap().config = config;
-    }
-
-    pub async fn is_available(&self) -> bool {
-        self.snapshot().state != CircuitState::Open
+        let mut circuit = self.inner.lock().unwrap();
+        if config.failure_threshold == 0 || circuit.config.failure_threshold == 0 {
+            circuit.transition(CircuitState::Closed);
+        }
+        circuit.config = config;
     }
 
     pub fn snapshot(&self) -> CircuitSnapshot {
@@ -254,8 +275,25 @@ impl CircuitBreaker {
         circuit.advance(&self.label);
         CircuitSnapshot {
             state: circuit.state,
+            failures: circuit.trip_failures,
+            last_status: circuit.last_status,
+            probing: circuit.probe_in_flight,
             remaining_seconds: circuit.remaining().as_millis().div_ceil(1000) as u64,
         }
+    }
+
+    // Reserve one health check without admitting normal traffic or restarting the cooldown.
+    pub(crate) fn cooldown_probe(self: &Arc<Self>) -> Option<CircuitAttempt> {
+        let mut c = self.inner.lock().unwrap();
+        if c.state != CircuitState::Open || c.probe_in_flight {
+            return None;
+        }
+        c.probe_in_flight = true;
+        Some(CircuitAttempt {
+            breaker: self.clone(),
+            generation: c.generation,
+            probe: true,
+        })
     }
 
     pub async fn allow_request(&self) -> AllowResult {

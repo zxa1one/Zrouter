@@ -221,9 +221,14 @@ async fn request(http: &Client, url: &Url, auth: Auth, key: &str) -> Result<Resp
 
 async fn http_error(url: &Url, response: Response, key: &str) -> String {
     let status = response.status();
-    let excerpt = upstream::error_excerpt(response, key, 200).await;
+    let (excerpt, balance_error) = upstream::error_excerpt(response, key, 200).await;
+    let hint = if balance_error {
+        "线路余额不足 · "
+    } else {
+        ""
+    };
     format!(
-        "HTTP {status} · {}\n{excerpt}",
+        "HTTP {status} · {hint}{}\n{excerpt}",
         upstream::safe_url(url, key)
     )
 }

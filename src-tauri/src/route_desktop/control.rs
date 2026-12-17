@@ -30,6 +30,7 @@ pub(crate) struct Preferences {
     pub failover_timeout: bool,
     pub retries: u32,
     pub probe_interval: u32,
+    pub single_line_breaker: bool,
     pub circuit_failures: u32,
     pub circuit_cooldown: u32,
 }
@@ -46,6 +47,7 @@ impl Default for Preferences {
             failover_timeout: true,
             retries: 3,
             probe_interval: 30,
+            single_line_breaker: true,
             circuit_failures: 3,
             circuit_cooldown: 180,
         }
@@ -129,7 +131,13 @@ impl Preferences {
     }
 
     pub(super) fn apply_circuit(&self, config: &mut crate::proxy::types::AppProxyConfig) {
-        config.circuit_failure_threshold = self.circuit_failures;
+        // Zero disables the breaker without disabling routing metrics or model rules.
+        config.circuit_failure_threshold =
+            if config.auto_failover_enabled || self.single_line_breaker {
+                self.circuit_failures
+            } else {
+                0
+            };
         config.circuit_success_threshold = 1;
         config.circuit_timeout_seconds = self.circuit_cooldown;
         config.circuit_min_requests = 0;
@@ -267,7 +275,13 @@ pub(super) async fn z_toggle_failover(
         }
     }
     config.auto_failover_enabled = enabled;
+    Preferences::read(&state.db)?.apply_circuit(&mut config);
+    let circuit = (&config).into();
     state.db.update_proxy_config_for_app(config).await?;
+    state
+        .proxy_service
+        .update_circuit_breaker_config_for_app(&app, circuit)
+        .await?;
     Ok(())
 }
 
@@ -837,6 +851,8 @@ pub(super) struct SettingsInput {
     failover_timeout: bool,
     retries: u32,
     probe_interval: u32,
+    #[serde(default)]
+    single_line_breaker: Option<bool>,
     circuit_failures: u32,
     circuit_cooldown: u32,
     #[serde(default)]
@@ -875,6 +891,9 @@ pub(super) async fn z_settings(
     prefs.failover_timeout = values.failover_timeout;
     prefs.retries = values.retries;
     prefs.probe_interval = values.probe_interval;
+    if let Some(enabled) = values.single_line_breaker {
+        prefs.single_line_breaker = enabled;
+    }
     prefs.circuit_failures = values.circuit_failures;
     prefs.circuit_cooldown = values.circuit_cooldown;
     prefs.validate_policy()?;

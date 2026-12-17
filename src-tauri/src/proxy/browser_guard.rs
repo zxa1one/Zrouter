@@ -62,7 +62,7 @@ pub(super) async fn reject_browser_requests(
                 Json(json!({
                     "error": {
                         "type": "forbidden",
-                        "message": format!("CC Switch local proxy: {reason}"),
+                        "message": format!("Zrouter local proxy: {reason}"),
                     }
                 })),
             )

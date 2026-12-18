@@ -8,7 +8,7 @@ const companion = createCompanionStage(invoke, notice);
 const readyAt = Date.now();
 const titles = {
   dashboard: "路由控制中心", clients: "客户端接入", routes: "线路与备用队列",
-  authenticity: "模型鉴真", logs: "用量统计与日志", settings: "本地路由服务设置",
+  authenticity: "模型鉴真", settings: "本地路由服务设置",
 };
 const apps = { claude: "Claude Code", codex: "Codex CLI", gemini: "Gemini CLI" };
 const wire = { claude: "Messages", codex: "Responses", gemini: "Gemini" };
@@ -33,7 +33,6 @@ const scopeKey = "zrouter-workspace-client";
 let data, view = "dashboard", scope = "claude", scopeId, busy = false, refreshing = false;
 let logs = { rows: [], stats: [], trend: [] };
 let probes = {};
-let filters = { app: "", provider: "", status: 0, page: 0, events: true, days: 7, trend: true };
 let reveal = null, revealTimer, routeMood;
 let sortingQueue = false, autoScroll = true, needsLine;
 let lastSample, rate = 0, renderKey, dialogSubmit;
@@ -129,7 +128,7 @@ async function refresh() {
   }
   refreshing = true;
   const requestView = view;
-  const logFilters = requestView === "logs" ? { ...filters } : { days: 1 };
+  const logFilters = { days: 1 };
   try {
     const ids = Object.keys(apps);
     const [desktop, lines, overviews, queues, logResult] = await Promise.all([
@@ -137,14 +136,14 @@ async function refresh() {
       Promise.all(ids.map((app) => invoke("route_lines", { app }))),
       Promise.all(ids.map((app) => invoke("route_overview", { app }))),
       Promise.all(ids.map((appType) => invoke("get_failover_queue", { appType }))),
-      requestView === "dashboard" || requestView === "logs"
+      requestView === "dashboard"
         ? invoke("z_logs", { filters: logFilters })
         : Promise.resolve(null),
     ]);
     const asMap = (values) => Object.fromEntries(ids.map((id, index) => [id, values[index]]));
     data = { ...desktop, lines: asMap(lines), overviews: asMap(overviews), queues: asMap(queues) };
     reconcileScope();
-    if (view === requestView && logResult && (view !== "logs" || JSON.stringify(logFilters) === JSON.stringify(filters))) {
+    if (view === requestView && logResult) {
       logs = logResult;
       if (view === "dashboard") {
         hasDashboardLogs = true;
@@ -205,10 +204,6 @@ function reconcileScope() {
     || clients[0];
   if (!row || (scopeId === row.id && scope === (row.protocol || row.id))) return;
   selectScope(row.id);
-  if (view === "logs" && filters.app && filters.app !== scope) {
-    filters = { ...filters, app: scope, provider: "", page: 0 };
-    refreshAgain = true;
-  }
 }
 
 function selectScope(next) {
@@ -233,24 +228,21 @@ function highlightScope() {
 
 function renderScope() {
   const group = $("scope-wrap");
-  group.hidden = !data || !["dashboard", "routes", "logs"].includes(view);
+  group.hidden = !data || !["dashboard", "routes"].includes(view);
   if (group.hidden) return;
   const clients = data.clients;
-  const rows = [{id: "", name: "全部"}, ...clients];
-  const layout = JSON.stringify(rows.map((row) => [row.id, row.name, row.protocol]));
+  const layout = JSON.stringify(clients.map((row) => [row.id, row.name, row.protocol]));
   if (lastScopeLayout !== layout) {
     lastScopeLayout = layout;
-    $("scope-items").innerHTML = rows.map((row) => `<button type="button" data-scope-id="${attr(row.id)}"
-      title="${attr(label(row) + (row.protocol ? " · " + apps[row.protocol] + " 协议" : "") + (row.id ? " · 自动记住上次查看的客户端" : ""))}">${row.id ? clientMark(row) : ""}
-      <span class="scope-copy"><strong class="truncate">${html(label(row))}</strong>${row.id ? '<small class="scope-status"><i class="scope-dot" aria-hidden="true"></i><span></span></small>' : ""}</span>
+    $("scope-items").innerHTML = clients.map((row) => `<button type="button" data-scope-id="${attr(row.id)}"
+      title="${attr(label(row) + (row.protocol ? " · " + apps[row.protocol] + " 协议" : "") + " · 自动记住上次查看的客户端")}">${clientMark(row)}
+      <span class="scope-copy"><strong class="truncate">${html(label(row))}</strong><small class="scope-status"><i class="scope-dot" aria-hidden="true"></i><span></span></small></span>
       <span class="scope-ring" aria-hidden="true"></span></button>`).join("");
   }
   for (const button of $("scope-items").children) {
     const id = button.dataset.scopeId;
-    button.hidden = !id && view !== "logs";
     const row = clients.find((client) => client.id === id);
-    const current = view === "logs" && !filters.app ? id === "" : id === scopeId;
-    button.setAttribute("aria-pressed", String(current));
+    button.setAttribute("aria-pressed", String(id === scopeId));
     const dot = button.querySelector(".scope-dot");
     dot?.classList.toggle("routed", Boolean(row?.attached));
     const status = button.querySelector(".scope-status span");
@@ -354,12 +346,10 @@ async function startRouting() {
 }
 
 function setView(next) {
+  if (!titles[next]) next = "dashboard";
   if (view !== next && next === "dashboard") {
     hasDashboardLogs = false;
     lastRequestIds = undefined;
-  }
-  if (view !== next && next === "logs" && filters.app && filters.app !== scope) {
-    filters = { ...filters, app: scope, provider: "", page: 0 };
   }
   view = next;
   sortingQueue = false;
@@ -450,18 +440,13 @@ function render() {
   const recoveryShown = Boolean(recoveryMarkup);
   const newlyShown = recoveryShown && !$("view").hasAttribute("data-recovery");
   $("view").toggleAttribute("data-recovery", recoveryShown);
-  const output = recoveryMarkup + { dashboard, clients: clientsView, routes: routesView, authenticity: authenticity.layout, logs: logsView, settings: settingsView }[view]();
+  const output = recoveryMarkup + { dashboard, clients: clientsView, routes: routesView, authenticity: authenticity.layout, settings: settingsView }[view]();
   const key = `${view}:${output}`;
   if (renderKey !== key) {
     renderKey = key;
     const terminal = $("view").querySelector(".terminal");
     const previous = terminal?.scrollTop || 0;
     $("view").innerHTML = output;
-    if (view === "logs") {
-      for (const bar of $("view").querySelectorAll(".quality-bars i")) {
-        bar.style.height = Number(bar.dataset.height) + "%";
-      }
-    }
     const next = $("view").querySelector(".terminal");
     if (next) next.scrollTop = previous;
     companion.refreshSettings();
@@ -486,13 +471,6 @@ function render() {
     updateLiveLog(status, address);
     if (hasDashboardLogs) updateRequestPulses();
   }
-  if (view === "logs") {
-    for (const node of $("view").querySelectorAll("[data-metric-value]")) {
-      const name = node.dataset.metric;
-      const format = name === "cost" ? usdLabel : name === "count" ? (value) => countLabel(Math.round(value)) : (value) => `${Math.round(value)} ms`;
-      displayMetric(`logs:${name}:${filters.app}:${filters.provider}`, node, Number(node.dataset.metricValue), format);
-    }
-  }
   $("submit-dialog").disabled = busy;
 }
 
@@ -502,11 +480,12 @@ function clientMark(row) {
 
 function clientTile(row) {
   const on = data.preferences.selected[row.id];
-  return `<label class="client-tile ${row.attached ? "active" : on ? "selected" : ""}">
-    ${clientMark(row)}
-    <span class="client-name truncate" title="${attr(label(row))}">${html(label(row))}</span>
+  const stateLabel = row.attached ? "已路由接管" : row.pendingRecovery ? "待恢复" : row.detected ? "未接管" : "待配置";
+  return `<label class="client-tile ${row.attached ? "active" : on ? "selected" : ""}" title="${attr(label(row) + " · " + stateLabel)}">
     <input type="checkbox" aria-label="接入 ${attr(label(row))}" data-select="${attr(row.id)}" ${checked(on)} ${disabled(busy || overview()?.status.running)}>
-    ${clientStatus(row)}
+    ${clientMark(row)}
+    <span class="client-name truncate">${html(label(row))}</span>
+    ${row.attached ? '<i class="tile-live-dot" aria-label="已路由接管"></i>' : ""}
   </label>`;
 }
 
@@ -640,7 +619,10 @@ function primaryPanel(line, status) {
       <div class="cluster">${circuitBadge(line)}<small>连续失败 ${overview().circuits[line.id].failures ?? data.preferences.circuitFailures} 次${overview().circuits[line.id].lastStatus ? " · HTTP " + overview().circuits[line.id].lastStatus : ""} · ${overview().failover ? "自动故障转移已开启" : "自动故障转移未开启"}</small></div>
       <div class="cluster">${retryPrimary(line)}${resetCircuit(line)}</div>
     </div>` : ""}
-    ${line?.model ? `<div class="primary-model truncate" title="${attr(line.model)}"><span>上游模型</span><code>${html(line.model)}</code></div>` : ""}
+    <div class="primary-meta">
+      ${line?.model ? `<span class="primary-model truncate" title="${attr(line.model)}">模型 <code>${html(line.model)}</code></span>` : ""}
+      <span class="protocol-inline ${line ? "" : "placeholder"}" title="${attr(protocol)}">${icon("swap")}<strong>${html(protocol)}</strong>${line ? "" : "<small>示例</small>"}</span>
+    </div>
     <div class="credentials" data-placeholder="${!line}">
       <div class="credential">
         <span>Base URL</span><code class="truncate" title="${attr(endpoint)}">${html(endpoint)}</code>
@@ -651,14 +633,11 @@ function primaryPanel(line, status) {
         ${action("", "reveal", line?.id, { icon: showKey ? "eye-off" : "eye", title: showKey ? "隐藏 API Key" : "显示 API Key", className: "icon-button", disabled: busy || !line })}
       </div>
     </div>
-    <div class="protocol-band ${line ? "" : "placeholder"}">
-      ${icon("swap")}<span>协议转换</span><strong class="truncate" title="${attr(protocol)}">${html(protocol)}</strong>${line ? "" : "<small>示例</small>"}
-    </div>
     <dl class="route-status" aria-label="主线路状态">
-      <div><dt>最近耗时</dt><dd ${Number.isFinite(latency) ? `data-latency="${latency}"` : ""}>${Number.isFinite(latency) ? html(latency) + " ms" : "—"}</dd></div>
-      <div><dt>吞吐量</dt><dd data-throughput>0.0 KB/s</dd></div>
-      <div><dt>生成速率</dt><dd data-generation>—</dd></div>
+      <div><dt>耗时</dt><dd ${Number.isFinite(latency) ? `data-latency="${latency}"` : ""}>${Number.isFinite(latency) ? html(latency) + " ms" : "—"}</dd></div>
       <div><dt title="首字延迟">TTFT</dt><dd data-ttft>—</dd></div>
+      <div><dt>速率</dt><dd data-generation>—</dd></div>
+      <div><dt>吞吐</dt><dd data-throughput>0.0 KB/s</dd></div>
       <div><dt>状态</dt><dd class="state ${stateTone}"><i></i>${html(state)}</dd></div>
     </dl>
     ${!line ? `<div class="route-setup ${needsLine === scope ? "attention" : ""}">
@@ -673,8 +652,8 @@ function primaryPanel(line, status) {
     </div>` : ""}
     <div class="panel-actions">
       <div class="cluster">
-        ${action("管理线路", "view-routes", "", { icon: "settings" })}
-        ${action(probeInProgress && probeInProgress === line?.id ? "测速中…" : "测试延迟", "probe", line?.id, { icon: "pulse", disabled: busy || !line, className: probeInProgress && probeInProgress === line?.id ? "route-probing" : "" })}
+        ${action("管理线路", "view-routes", "", { icon: "settings", className: "soft-btn" })}
+        ${action(probeInProgress && probeInProgress === line?.id ? "测速中…" : "测试延迟", "probe", line?.id, { icon: "pulse", disabled: busy || !line, className: probeInProgress && probeInProgress === line?.id ? "soft-btn route-probing" : "soft-btn" })}
       </div>
       <label class="switch toggle forward-toggle">
         <span>本机流量转发</span><span class="toggle-value">${status.running ? "ON" : "OFF"}</span>
@@ -692,15 +671,14 @@ function backupPanel(backups) {
   const policy = [...codes, ...(data.preferences.failoverTimeout ? ["超时"] : [])].join(" / ") || "网络错误";
   return `<section class="card backup-panel" aria-label="备用队列与健康检查">
     <div class="section-head">
-      ${sectionTitle("备用队列与健康检查", "pulse")}
-      ${action("", "probe-group", "", { icon: "pulse", className: "icon-button", title: "检查该客户端所有线路", disabled: busy || !lineData().length })}
-    </div>
-    <div class="failover-strip">
-      <label class="switch toggle distinct-toggle" title="${attr(policy)}">
-        <input type="checkbox" role="switch" data-failover ${checked(enabled)} ${disabled(busy)}>
-        <span>${shortCodes ? html(shortCodes) + (hasMore ? " 等" : "") + " " : ""}自动故障转移</span>
-      </label>
-      ${pill(enabled ? "已开启" : "已关闭", enabled ? "good" : "")}
+      ${sectionTitle("备用队列", "pulse")}
+      <div class="cluster">
+        <label class="switch toggle distinct-toggle" title="${attr((shortCodes ? shortCodes + (hasMore ? " 等 " : " ") : "") + "自动故障转移 · " + policy)}">
+          <input type="checkbox" role="switch" data-failover ${checked(enabled)} ${disabled(busy)}>
+          <span>自动故障转移</span>
+        </label>
+        ${action("", "probe-group", "", { icon: "pulse", className: "icon-button", title: "检查该客户端所有线路", disabled: busy || !lineData().length })}
+      </div>
     </div>
     <div class="queue-list">
       ${backups.length
@@ -713,7 +691,7 @@ function backupPanel(backups) {
       : "开启故障转移后，可按优先级接续请求。"}</p>`}
     <div class="cluster queue-actions panel-actions">
       ${action("添加备用线路", "new-backup", "", { icon: "plus", className: "accent", disabled: busy })}
-      ${action(sortingQueue ? "完成排序" : "排序调整", "sort-queue", "", { icon: "sort", disabled: busy || backups.length < 2 })}
+      ${action(sortingQueue ? "完成排序" : "排序调整", "sort-queue", "", { icon: "sort", className: "soft-btn", disabled: busy || backups.length < 2 })}
     </div>
   </section>`;
 }
@@ -724,25 +702,31 @@ function dashboard() {
   const backups = queueIds().filter((id) => id !== primaryId())
     .map((id) => lines.find((line) => line.id === id)).filter(Boolean);
   const picked = data.clients.filter((row) => data.preferences.selected[row.id]).length;
-  const viewing = label(data.clients.find((row) => row.id === scopeId));
   const today = logs.stats.filter((row) => row.app === scope).reduce((totals, row) => ({
     input: totals.input + row.input, cacheRead: totals.cacheRead + row.cacheRead, cacheCreation: totals.cacheCreation + row.cacheCreation,
-  }), { input: 0, cacheRead: 0, cacheCreation: 0 });
-  return `<section class="card client-panel">
-      <div class="section-head">${sectionTitle("启用路由时接管的客户端", "clients")}
-        <span class="client-count"><span class="truncate" title="${attr(viewing)}">当前查看 <b>${html(viewing)}</b></span>已选 ${picked} / ${data.clients.length}</span>
-      </div>
-      <div class="client-grid">${data.clients.map(clientTile).join("")}${action("添加新客户端", "new-client", "", { icon: "plus", className: "new-client", disabled: busy })}</div>
+    cost: totals.cost + (row.cost || 0),
+  }), { input: 0, cacheRead: 0, cacheCreation: 0, cost: 0 });
+  return `<section class="client-panel takeover-bar" aria-label="启用路由时接管的客户端">
+      <span class="takeover-label">${icon("clients")}<span>接管范围</span></span>
+      <div class="client-grid">${data.clients.map(clientTile).join("")}${action("添加", "new-client", "", { icon: "plus", className: "new-client", title: "添加新客户端", disabled: busy })}</div>
+      <span class="client-count">已选 <b>${picked}</b> / ${data.clients.length}</span>
     </section>
     <div class="dash-columns">
       ${primaryPanel(configuredPrimary, overview().status)}
       ${backupPanel(backups)}
     </div>
-    <section class="card log-card">
-      <div class="section-head">${sectionTitle("实时路由与协议转换日志", "terminal")}<div class="cluster"><span class="pill good dashboard-cache"><i></i>今日缓存命中 ${html(cacheHit(today))}</span>${action("查看详情", "view-logs", "", { className: "quiet-action", icon: "logs" })}</div></div>
+    <section class="log-card" aria-label="实时路由日志">
+      <div class="section-head log-section-head">
+        ${sectionTitle("实时路由日志", "terminal")}
+        <div class="cluster">
+          ${today.cost > 0 ? `<span class="pill">今日 ${html(usdLabel(today.cost))}</span>` : ""}
+          <span class="pill good dashboard-cache"><i></i>今日缓存命中 ${html(cacheHit(today))}</span>
+          ${action("导出 CSV", "export", "", { className: "quiet-action", icon: "download", disabled: busy })}
+        </div>
+      </div>
       <div class="terminal-shell">
         <div class="terminal-head">
-          <span class="live-title"><i></i>实时日志 <small>Live Log</small></span>
+          <span class="live-title"><i></i><small>Live Log</small></span>
           <div class="cluster">
             ${action("清除日志", "clear", "", { icon: "trash", className: "terminal-action", disabled: busy })}
             <label class="switch toggle log-toggle"><input type="checkbox" role="switch" data-auto-scroll checked>自动滚动</label>
@@ -832,58 +816,6 @@ function updateLiveLog(status, address) {
   terminal.scrollTop = autoScroll ? terminal.scrollHeight : position;
 }
 
-function terminal(rows) {
-  return `<div class="terminal" tabindex="0" aria-label="请求日志">${rows.length
-    ? logRows(rows) : '<p class="log-note">当前筛选条件下没有日志。</p>'}</div>`;
-}
-
-function usageTrend(days) {
-  if (!days?.length) return "";
-  const maxCost = Math.max(0.000001, ...days.map((day) => day.cost));
-  const maxTokens = Math.max(1, ...days.map((day) => day.tokens));
-  return `<figure class="usage-trend">
-    <figcaption><strong>近 7 天趋势</strong><span><i></i>费用</span><span><i></i>Tokens</span></figcaption>
-    <div class="trend-grid">
-      ${days.map((day) => `<div class="trend-row">
-        <time datetime="${attr(day.day)}">${html(day.day.slice(5))}</time>
-        <meter class="trend-cost" min="0" max="${maxCost}" value="${day.cost}" aria-label="${attr(day.day)} 费用">${day.cost}</meter>
-        <b>${html(usdLabel(day.cost))}</b>
-        <meter class="trend-tokens" min="0" max="${maxTokens}" value="${day.tokens}" aria-label="${attr(day.day)} Tokens">${day.tokens}</meter>
-        <b>${countLabel(day.tokens)}</b>
-      </div>`).join("")}
-    </div>
-  </figure>`;
-}
-
-function qualityPanel(){
-  const savings=logs.savings || {};
-  const amount=key=>savings[key]==null?"暂无可比数据":`${savings[key]<0?"多花":"节省"} $${Math.abs(savings[key]).toFixed(5)} · ${savings[key+"Count"]} 次`;
-  const groups=new Map();
-  for(const row of logs.quality || []){
-    const k=JSON.stringify([row.app,row.id]);
-    if(!groups.has(k)) groups.set(k,Array(24).fill(null));
-    groups.get(k)[23-row.hour]=row;
-  }
-  const lines=[...groups.values()].map(hours=>{
-    const rows=hours.filter(Boolean), {app,id}=rows[0];
-    const name=data.lines[app]?.find(l=>l.id===id)?.name||id;
-    const sum=key=>rows.reduce((s,r)=>s+r[key],0);
-    const n=sum("count"), percent=100*sum("ok")/n;
-    const total=rows.reduce((s,r)=>s+r.ms*r.count,0);
-    const last=hours[23], prev=last && n-last.count;
-    const slower=prev>=3 && last.count>=3 && last.ms>2*(total-last.ms*last.count)/prev;
-    const warning=n>=3 && percent<90?"成功率低于 90%":slower?"最近一小时耗时翻倍":"";
-    const max=Math.max(1,...rows.map(r=>r.ms));
-    return `<div class="quality-row"><div><strong>${html(apps[app])} · ${html(name)}</strong> ${warning?pill(warning,"warn"):""}
-    <br><small>${percent.toFixed(1)}% 成功 · ${n} 次 · 平均 ${Math.round(total/n)} ms · 429 × ${sum("limited")} · 5xx × ${sum("errors")}</small></div>
-    <div class="quality-bars">${hours.map((r,i)=>`<i title="${24-i}–${23-i} 小时前 · ${r?`${Math.round(r.ms)} ms · 成功 ${r.ok}/${r.count}`:"无请求"}" class="${!r?"idle":r.ok<r.count?"failed":"normal"}" data-height="${r?Math.max(8,100*r.ms/max):4}"></i>`).join("")}</div></div>`;
-  });
-  return `<div class="insights"><div class="cluster"><strong>缓存净额 · ${amount("cache")}</strong><strong>模型分流 · ${amount("split")}</strong></div>
-  <small>按所选周期估算，缓存扣除写入溢价，分流按相同用量对比主线价格。仅计有用量和价格的新记录。</small>
-  <h3>近 24 小时线路质量</h3><small>按最终请求统计，含全部状态码。右侧为每小时平均耗时，最右为最近一小时，琥珀色表示有失败。</small>
-  ${lines.join("")||"<p>暂无请求样本</p>"}</div>`;
-}
-
 async function showPacket(id){
   const row=logs.rows.find(r=>r.eventId===id);
   if(!row)return;
@@ -929,7 +861,7 @@ async function showPacket(id){
 }
 
 let captureLimit=200;
-invoke("z_capture_limit",{limit:null}).then(n=>{if(Number.isInteger(n)) captureLimit=n}).catch(notice);
+if (window.__TAURI__) invoke("z_capture_limit",{limit:null}).then(n=>{if(Number.isInteger(n)) captureLimit=n}).catch(notice);
 $("view").addEventListener("keydown",event=>{
   if(event.target.matches('[data-action="packet"]') && ["Enter"," "].includes(event.key)){event.preventDefault();event.target.click()}
 });
@@ -938,56 +870,6 @@ $("view").addEventListener("change",async event=>{
   try{captureLimit=await invoke("z_capture_limit",{limit:Number(event.target.value)});toast("抓包设置已更新")}
   catch(error){event.target.value=captureLimit;notice(error)}
 });
-
-function logsView() {
-  const totals = Object.fromEntries(["count", "success", "switches", "tokens", "input", "output", "cacheRead", "cacheCreation", "reasoning", "cost", "unpriced", "missingUsage"].map(
-    (metric) => [metric, logs.stats.reduce((sum, row) => sum + (row[metric] || 0), 0)],
-  ));
-  const pct = (success, count) => count ? `${(success / count * 100).toFixed(1)}%` : "—";
-  const ms = (latency, count) => count ? `${Math.round(latency)} ms` : "—";
-  const providers = Object.entries(data.lines).filter(([app]) => !filters.app || app === filters.app).flatMap(([, lines]) => lines);
-  const summary = [
-    ["费用估算 · USD", usdLabel(totals.cost), "spend"],
-    ["缓存命中率", cacheHit(totals), "hit"],
-    ["Input", countLabel(totals.input)],
-    ["Output", countLabel(totals.output)],
-    ["Cache Read", countLabel(totals.cacheRead)],
-    ["Cache Creation", countLabel(totals.cacheCreation)],
-    ["Reasoning", countLabel(totals.reasoning)],
-  ];
-  return `<section class="card usage-card">
-    <div class="section-head">${sectionTitle("Token 用量与费用", "logs")}<div class="cluster usage-filters">
-      <select data-filter="days" aria-label="统计时间">
-        <option value="1" ${selected(filters.days, 1)}>今日</option><option value="7" ${selected(filters.days, 7)}>近 7 天</option>
-      </select>
-      <select data-filter="provider" aria-label="按线路筛选"><option value="">所有线路</option>${providers.map((row) => `<option value="${attr(row.id)}" ${selected(filters.provider, row.id)}>${html(row.name)}</option>`).join("")}</select>
-    </div></div>
-    <div class="stats usage-stats">
-      ${summary.map(([label, value, tone]) => `<div class="stat ${tone || ""}"><small>${label}</small><strong title="${attr(value)}" ${tone === "spend" ? `data-metric="cost" data-metric-value="${totals.cost}"` : ""}>${html(value)}</strong></div>`).join("")}
-    </div>
-    <div class="usage-caption">
-      <span><span data-metric="count" data-metric-value="${totals.count}">${countLabel(totals.count)}</span> 次请求 · 成功率 ${pct(totals.success, totals.count)} · ${countLabel(totals.switches)} 次故障转移</span>
-      <span>Input 为新输入，Output 含上游报告的 Reasoning。</span>
-    </div>
-    ${totals.unpriced || totals.missingUsage ? `<div class="usage-alert" role="status">
-      ${totals.unpriced ? `${countLabel(totals.unpriced)} 条有用量但缺少单价，可在线路中补充费率。` : ""}
-      ${totals.missingUsage ? `${countLabel(totals.missingUsage)} 条成功请求未提供可计量用量。` : ""}
-    </div>` : ""}
-    ${usageTrend(logs.trend)}
-    ${qualityPanel()}
-    ${logs.stats.length ? `<div class="table-wrap"><table class="usage-table"><thead><tr><th>客户端</th><th>线路</th><th>请求</th><th>成功率</th><th>平均延迟</th><th>转移</th><th>Tokens</th><th>缓存命中</th><th>费用</th></tr></thead>
-      <tbody>${logs.stats.map((row) => `<tr><td>${html(apps[row.app] || row.app)}</td><td>${html(row.name)}</td><td>${countLabel(row.count)}</td><td>${pct(row.success, row.count)}</td><td>${ms(row.latency, row.count)}</td><td>${row.switches}</td><td>${countLabel(row.tokens)}</td><td>${cacheHit(row)}</td><td>${html(usdLabel(row.cost))}</td></tr>`).join("")}</tbody>
-    </table></div>` : ""}
-    </section>
-    <section class="card"><div class="section-head"><h2>请求日志</h2><div class="cluster">${action("导出 CSV", "export", "", { disabled: busy })}${action("清空", "clear", "", { className: "danger", disabled: busy })}</div></div>
-      <div class="cluster section-head">
-        <input type="number" min="100" max="599" data-filter="status" aria-label="按 HTTP 状态码筛选" placeholder="HTTP 状态码" value="${filters.status || ""}">
-        <label class="switch"><input type="checkbox" data-filter="events" ${checked(filters.events)}>显示路由事件</label>
-      </div>
-      ${terminal(logs.rows)}
-      <div class="cluster"><small>第 ${filters.page + 1} 页</small>${action("上一页", "previous", "", { disabled: filters.page === 0 })}${action("下一页", "next", "", { disabled: logs.rows.length < 60 })}</div>
-    </section>`;
-}
 
 function settingsView() {
   const prefs = data.preferences;
@@ -1252,7 +1134,7 @@ function openLine(line, backup = false, template) {
       timeout: timeout ? Number(timeout) : null, priority: priority !== "" ? Number(priority) : null,
       backup, mappings: readRules(form, "map"), pricing, balance,
     } });
-    if (line) delete probes[line.id];
+    if (line) delete probes[lineKey(app, line.id)];
     concealKey();
   }, "保存", "line");
   readModels = routeModels.mount($("dialog-fields").querySelector("[data-route-models]"), app, line);
@@ -1293,7 +1175,7 @@ async function probeLines(app, id, mascot = false) {
 }
 
 function exportLogs() {
-  return invoke("z_logs", { filters: { ...filters, export: true } }).then(({ rows }) => {
+  return invoke("z_logs", { filters: { days: 7, events: true, export: true } }).then(({ rows }) => {
     const csvField = (field) => {
       let cell = String(field ?? "");
       if (/^[=+\-@\t\r]/.test(cell)) cell = "'" + cell;
@@ -1319,10 +1201,6 @@ $("scope-items").addEventListener("click", (event) => {
   if (id) {
     selectScope(id);
     try { localStorage.setItem(scopeKey, scopeId); } catch {}
-  }
-  if (view === "logs" && (filters.app !== (id ? scope : "") || filters.provider || filters.page)) {
-    filters = { ...filters, app: id ? scope : "", provider: "", page: 0 };
-    refresh().catch(notice);
   }
   render();
   button.scrollIntoView?.({ behavior: "instant", block: "nearest", inline: "nearest" });
@@ -1432,21 +1310,13 @@ $("view").addEventListener("change", (event) => {
   if ("autoScroll" in input.dataset) {
     autoScroll = input.checked;
     const terminal = $("view").querySelector(".live-rows");
-    if (autoScroll) terminal.scrollTop = terminal.scrollHeight;
+    if (autoScroll && terminal) terminal.scrollTop = terminal.scrollHeight;
   }
   if ("split" in input.dataset) {
     const app = scope;
     change(() => invoke("z_split", { app, rules: { rules: data.splitRules?.[app]?.rules || {}, enabled: input.checked } }));
   }
   if ("failover" in input.dataset) change(() => invoke("z_toggle_failover", { app: scope, enabled: input.checked }));
-  if (input.dataset.filter) {
-    const name = input.dataset.filter;
-    filters[name] = input.type === "checkbox" ? input.checked
-      : input.type === "number" || name === "days" ? Number(input.value) : input.value;
-    if (name === "app") filters.provider = "";
-    filters.page = 0;
-    refresh().catch(notice);
-  }
 });
 
 $("view").addEventListener("click", (event) => {
@@ -1481,7 +1351,6 @@ $("view").addEventListener("click", (event) => {
     case "config-import": previewImport("backup"); break;
     case "sort-queue": sortingQueue = !sortingQueue; render(); break;
     case "view-routes": setView("routes"); break;
-    case "view-logs": setView("logs"); break;
     case "split-rules": openSplit(); break;
     case "retry-primary":
       change(async () => {
@@ -1554,8 +1423,6 @@ $("view").addEventListener("click", (event) => {
       break;
     case "clear":
       confirmDialog("清空日志", "将清空路由日志和用量统计。当天已核算的限额费用会继续累计。", "清空", () => invoke("z_clear_logs")); break;
-    case "previous": filters.page -= 1; refresh().catch(notice); break;
-    case "next": filters.page += 1; refresh().catch(notice); break;
   }
 });
 

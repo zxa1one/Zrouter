@@ -34,7 +34,7 @@ function fixture() {
     calls.push([name,args]);
     switch (name) {
       case "z_desktop": return {
-        version:"1.1.2", clients, preferences:{ selected:{ claude:true }, retries:3, circuitFailures:3, circuitCooldown:180, probeInterval:30, failoverStatuses:[503,429], tray:true },
+        version:"1.1.3", clients, preferences:{ selected:{ claude:true }, retries:3, circuitFailures:3, circuitCooldown:180, probeInterval:30, failoverStatuses:[503,429], tray:true },
         probes: request ? {} : {"claude/main":{outcome:"failed", status:403, requestUrl:lines[0].endpoint + "/chat/completions", error:"Fixture: stream required"}},
         traffic: request ? {latest:metrics, lines:{"claude/main":{metrics, lastSuccessAt:new Date().toISOString()}}} : {lines:{}},
       };
@@ -193,7 +193,7 @@ const server = http.createServer(async (req,res) => {
       await until(()=>main.evalJS(`zrouterAppearance.preferences().theme === "${name}" && document.documentElement.dataset.theme === zrouterAppearance.resolved()`));
       assert.equal(await main.evalJS('JSON.parse(localStorage.getItem("zrouter-appearance"))?.theme || "light"'), name);
     };
-    const views = ["dashboard","clients","routes","authenticity","logs","settings"];
+    const views = ["dashboard","clients","routes","authenticity","settings"];
     async function navigate(view) {
       await main.evalJS(`document.querySelector('[data-view=${view}]').click()`);
       await until(()=>main.evalJS(`document.querySelector("#view").dataset.view === "${view}" && Boolean(document.querySelector("#view .card"))`));
@@ -265,14 +265,11 @@ const server = http.createServer(async (req,res) => {
     await navigate("routes");
     assert.equal(await currentClient(), "codex");
     await navigate("dashboard");
-    assert(await main.evalJS('document.querySelector(".client-count").textContent.includes("当前查看 Codex CLI")'));
+    assert.equal(await currentClient(), "codex");
     assert(await main.evalJS('!test.calls.some(([name]) => name === "z_select")'));
     await reloadClient("codex");
     assert(await main.evalJS('document.querySelector("[data-scope-id=codex] .scope-ring").getAnimations().length > 0'));
     assert(await main.evalJS('document.querySelector("[data-select=claude]").checked && !document.querySelector("[data-select=codex]").checked'));
-    await navigate("logs");
-    await main.evalJS('document.querySelector(\'[data-scope-id=""]\').click()');
-    await reloadClient("codex");
     await main.evalJS('document.querySelector("[data-scope-id=custom-demo]").click()');
     await reloadClient("custom-demo");
     await main.evalJS('test.clients.pop(); refresh()');
@@ -349,12 +346,10 @@ const server = http.createServer(async (req,res) => {
     assert(await main.evalJS('window.scopeClaude === document.querySelector("[data-scope-id=claude]")'));
     await main.evalJS('document.querySelector("[data-scope-id=custom-demo]").click()');
     assert(await main.evalJS('document.querySelector("[data-scope-id=custom-demo]").getAttribute("aria-pressed") === "true" && document.querySelector("#view").textContent.includes("Codex CLI")'));
-    await navigate("logs");
-    await until(()=>main.evalJS('document.querySelector(".insights")?.textContent.includes("成功率低于 90%") && document.querySelector(".insights").textContent.includes("0.00500")'));
-    await main.evalJS('document.querySelector("[data-scope-id=custom-demo]").click()');
-    await until(()=>main.evalJS('test.calls.some(([name,args])=>name==="z_logs" && args.filters.app==="codex")'));
+    assert.equal(await main.evalJS('document.querySelector("nav [data-view=logs]")'), null);
+    assert(await main.evalJS('document.querySelector(".brand-avatar")?.getAttribute("src") === "icons/zrouter-avatar.png"'));
     await navigate("dashboard");
-    assert(await main.evalJS('document.querySelector(".client-panel h2").textContent === "启用路由时接管的客户端" && document.querySelectorAll(".client-grid .client-tile").length === 4 && document.querySelector(".client-grid [data-select=claude]").checked && document.querySelector(".client-grid .client-tile.active .pill").textContent === "已路由接管"'));
+    assert(await main.evalJS('document.querySelector(".client-panel .takeover-label")?.textContent.includes("接管范围") && document.querySelectorAll(".client-grid .client-tile").length === 4 && document.querySelector(".client-grid [data-select=claude]").checked && Boolean(document.querySelector(".client-grid .client-tile.active .tile-live-dot"))'));
     assert(await main.evalJS('document.querySelector(".scope-bar button:not([hidden])").offsetHeight === 44 && document.querySelector(".scope-bar .client-mark img").offsetWidth === 20 && document.querySelector(".scope-status").textContent.includes("已接管")'));
     await click('[data-scope-id=claude]');
     await main.evalJS("test.tripped=true; refresh()");
@@ -433,7 +428,7 @@ const server = http.createServer(async (req,res) => {
     assert.equal(await main.evalJS('document.querySelector("#theme-control [aria-pressed=true]").getAttribute("aria-label")'),"深蓝暗夜");
     assert.deepEqual(main.errors,[]);
     assert.deepEqual(menu.errors,[]);
-    console.log("Appearance smoke passed: client selection persistence and fallback, drag regions, routing pages, six pages in both themes, reduced motion, menu sync, health, metrics and companion visibility.");
+    console.log("Appearance smoke passed: avatar icon, client selection persistence and fallback, drag regions, routing pages, five pages in both themes, reduced motion, menu sync, health, metrics and companion visibility.");
   } finally {
     sessions.forEach(session=>session.close());
     const done = once(browserProcess,"exit");

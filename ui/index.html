@@ -62,8 +62,11 @@
 
   <header class="topbar" data-tauri-drag-region>
     <div class="brand" data-tauri-drag-region>
-      <div class="brand-mark" data-tauri-drag-region><svg class="icon" aria-hidden="true"><use href="#i-flower"/></svg></div>
-      <div data-tauri-drag-region><strong>Zrouter</strong><small>CC Switch Rust Routing Client</small></div>
+      <div class="brand-mark" data-tauri-drag-region>
+        <img class="brand-avatar brand-avatar-light" src="icons/zrouter-avatar.png" alt="Zrouter">
+        <img class="brand-avatar brand-avatar-dark" src="icons/zrouter-avatar-dark.png" alt="Zrouter">
+      </div>
+      <div data-tauri-drag-region><strong>Zrouter</strong><small>AI API Router</small></div>
     </div>
     <div class="top-actions" data-tauri-drag-region="false">
       <div id="theme-control" role="group" aria-label="外观主题" data-tauri-drag-region="false">
@@ -91,12 +94,6 @@
           <video id="companion-video" autoplay muted loop playsinline preload="metadata" hidden></video>
         </div>
         <button id="mascot-check" class="stage-probe" type="button" aria-label="检查全部线路" title="检查全部线路"></button>
-        <div class="stage-frame" aria-hidden="true">
-          <svg class="corner"><use href="#i-corner"/></svg>
-          <svg class="corner"><use href="#i-corner"/></svg>
-          <svg class="corner"><use href="#i-corner"/></svg>
-          <svg class="corner"><use href="#i-corner"/></svg>
-        </div>
         <span id="companion-badge" class="stage-badge" data-playback="still"><i></i><span id="companion-mode">伴随立绘</span><svg class="icon" aria-hidden="true" hidden><use href="#i-repeat"/></svg></span>
       </section>
       <nav aria-label="主导航"><span class="nav-highlight" aria-hidden="true"></span>
@@ -104,7 +101,6 @@
         <button type="button" data-view="clients"><svg class="icon" aria-hidden="true"><use href="#i-clients"/></svg>客户端接入</button>
         <button type="button" data-view="routes"><svg class="icon" aria-hidden="true"><use href="#i-routes"/></svg>线路与备用队列</button>
         <button type="button" data-view="authenticity"><svg class="icon" aria-hidden="true"><use href="#i-authenticity"/></svg>模型鉴真</button>
-        <button type="button" data-view="logs"><svg class="icon" aria-hidden="true"><use href="#i-logs"/></svg>用量统计与日志</button>
         <button type="button" data-view="settings"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg>本地路由服务设置</button>
       </nav>
     </aside>

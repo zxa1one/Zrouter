@@ -1,19 +1,26 @@
-# Zrouter v1.1.2
+# Zrouter v1.1.3
 
 **测的是你选中的 API 线路。比的是分词、协议、输出边界和可自动判分的能力。**
 
 Zrouter 是面向 Windows 与 macOS 的本地 AI API 路由器，基于 CC Switch 的 Rust 路由内核。它可以接管 Claude Code、Codex CLI、Gemini CLI，也可以在完全不接管客户端的情况下单独鉴定第三方线路宣称的模型。
 
-[v1.1.2 发布说明](https://github.com/zxa1one/Zrouter/releases/tag/v1.1.2) · [历史版本](https://github.com/zxa1one/Zrouter/releases) · [模型鉴真怎么做](#模型鉴真) · [源码与打包](#源码与打包)
+[v1.1.3 发布说明](https://github.com/zxa1one/Zrouter/releases/tag/v1.1.3) · [历史版本](https://github.com/zxa1one/Zrouter/releases) · [模型鉴真怎么做](#模型鉴真) · [源码与打包](#源码与打包)
 
 | 平台 | 安装包 |
 | --- | --- |
-| Windows 10 / 11 · x64 | [下载 Windows 安装程序](https://github.com/zxa1one/Zrouter/releases/download/v1.1.2/Zrouter-1.1.2-windows-x64-setup.exe)，使用 Microsoft Edge WebView2 |
-| macOS 12+ · Apple Silicon | [下载 macOS DMG](https://github.com/zxa1one/Zrouter/releases/download/v1.1.2/Zrouter-1.1.2-macos-arm64.dmg) |
+| Windows 10 / 11 · x64 | [下载 Windows 安装程序](https://github.com/zxa1one/Zrouter/releases/download/v1.1.3/Zrouter-1.1.3-windows-x64-setup.exe)，使用 Microsoft Edge WebView2 |
+| macOS 12+ · Apple Silicon | [下载 macOS DMG](https://github.com/zxa1one/Zrouter/releases/download/v1.1.3/Zrouter-1.1.3-macos-arm64.dmg) |
 
 Windows 安装包按当前用户安装。托盘入口位于任务栏通知区，macOS 入口位于菜单栏。
 
-[SHA-256 校验清单](https://github.com/zxa1one/Zrouter/releases/download/v1.1.2/SHA256SUMS.txt) · Windows 安装包未签名，macOS 应用使用 ad hoc 签名，未经 Apple 公证。升级前请先断开接管并退出旧版。
+[SHA-256 校验清单](https://github.com/zxa1one/Zrouter/releases/download/v1.1.3/SHA256SUMS.txt) · Windows 安装包未签名，macOS 应用使用 ad hoc 签名，未经 Apple 公证。升级前请先断开接管并退出旧版。
+
+## v1.1.3 更新
+
+- **界面去框化精简与 5 页导航**。移除与控制中心重复的「用量统计与日志」独立页，控制中心实时日志标题栏直接展示今日估算费用、今日缓存命中率与一键导出 CSV；点击任意日志行仍可查看脱敏报文与跨线路重放。
+- **消除冗余卡片边框与双客户端切换器**。将「启用路由时接管的客户端」四格大框收拢为单行无框「接管范围」胶囊条；主线路 Base URL / API Key 改为无框发丝分隔行，指标区重构为单排 5 列柔底条，备用队列故障转移开关合入标题行，立绘舞台缩小并无缝融底。
+- **全新头像图标与双主题交互动效**。macOS 与 Windows 应用图标升级为全新高清头像；界面左上角品牌头像随浅色 / 深蓝暗夜主题平滑交叉淡入淡出自动切换；全站控件补充细腻交互微动效与 280ms 主题切换过渡（完整支持系统减少动态效果）。
+- **前端细节修复**。修复编辑线路后测速缓存 Key 不一致导致的旧状态残留，以及非 Tauri 环境下抓包上限初始化缺少守卫的问题。
 
 ## v1.1.2 更新
 
@@ -87,7 +94,7 @@ Windows 安装包按当前用户安装。托盘入口位于任务栏通知区，
 
 ## 用量、余额与限额
 
-「用量统计与日志」按今日或近 7 天、客户端和线路查看费用、Token、缓存命中率与趋势。Input 记录新输入，缓存读取与创建单列。Output 包含上游报告的 Reasoning；自定义推理单价时按该价格拆算。在线路的「Token 计价」中可填写每百万 Token 单价和换算为 USD 的汇率。使用内置单价时，费用按实际发出的模型名估算。上游省略用量或没有匹配单价时，相应费用无法核算。
+「路由控制中心」实时日志标题栏直接展示当前客户端今日估算费用与缓存命中率，并支持一键导出近 7 天 CSV 明细。Input 记录新输入，缓存读取与创建单列；Output 包含上游报告的 Reasoning，自定义推理单价时按该价格拆算。在线路的「Token 计价」中可填写每百万 Token 单价和换算为 USD 的汇率。使用内置单价时，费用按实际发出的模型名估算。上游省略用量或没有匹配单价时，相应费用无法核算。
 
 在线路的「余额与低额提醒」选择 OneAPI / NewAPI 兼容计费、NewAPI 原生令牌额度或自定义同源路径，并填写轮询间隔与低余额阈值。NewAPI 原生模式显示该 API Key 的额度。自定义路径通过 JSON Pointer 取数，可按除数把原始额度换成显示单位。
 

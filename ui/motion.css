@@ -3,21 +3,49 @@ nav { position: relative; isolation: isolate; }
 nav button[aria-current], nav button[aria-current]:enabled:hover { background: transparent; border-color: transparent; }
 nav button[aria-current]::before { content: none; }
 .nav-highlight {
-  position: absolute; z-index: -1; pointer-events: none; top: 0; inset-inline: 0; height: 34px;
+  position: absolute; z-index: -1; pointer-events: none; top: 0; inset-inline: 0; height: 36px;
   transform: translateY(var(--nav-y, 0px)); opacity: 1;
-  border: 1px solid #f0d3bb; border-radius: 8px; background: #fdf1e8;
+  border: 0; border-radius: 9px; background: var(--orange-tint);
   transition: transform 220ms var(--motion-ease), opacity 175ms var(--motion-ease);
 }
-.nav-highlight::before { content: ""; position: absolute; inset: 5px auto 5px -1px; width: 3px; border-radius: 2px; background: var(--orange); }
-button, button.primary, .switch.toggle input { transition: transform 230ms var(--spring), opacity 150ms ease, background-color 150ms ease-out, border-color 150ms ease-out; }
+.nav-highlight::before { content: ""; position: absolute; inset: 7px auto 7px 0; width: 3px; border-radius: 2px; background: var(--orange); }
+button, button.primary, .switch.toggle input {
+  transition: transform 200ms var(--motion-ease), opacity 160ms ease, background-color 180ms ease, color 180ms ease, border-color 180ms ease, box-shadow 200ms ease;
+}
 button, button.primary { position: relative; }
+:root[data-motion=full] :is(button.primary, button.accent, button.soft-btn, #disconnect):enabled:hover {
+  transform: translateY(-1px);
+}
+:root[data-motion=full] nav button .icon {
+  transition: transform 180ms var(--motion-ease), color 180ms ease;
+}
+:root[data-motion=full] nav button:enabled:hover .icon {
+  transform: translateX(1.5px);
+}
+:root[data-motion=full] .card:hover {
+  box-shadow: 0 6px 22px rgba(155, 118, 76, .09), 0 1px 3px rgba(155, 118, 76, .04);
+}
+:root[data-theme=dark][data-motion=full] .card:hover {
+  box-shadow: 0 8px 26px rgba(0, 0, 0, .38);
+  border-color: rgba(120, 155, 255, .2);
+}
+:root[data-motion=full] .credential {
+  transition: background-color 160ms ease;
+  border-radius: 6px;
+}
+:root[data-motion=full] .stage-media img {
+  transition: opacity 260ms ease, transform 280ms var(--motion-ease);
+}
+:root[data-motion=full] .queue-row:not(.queue-slot) button {
+  transition: opacity 160ms ease, transform 180ms var(--motion-ease), background-color 160ms ease;
+}
 button.primary::after {
   content: ""; position: absolute; z-index: -1; pointer-events: none; inset: -2px;
   border-radius: inherit; box-shadow: 0 4px 12px #f26b1d52; opacity: 0; transition: opacity 175ms ease;
 }
 button.primary:enabled:hover::after { opacity: 1; }
 .switch.toggle input::after { transition: transform 240ms cubic-bezier(.25, 1.55, .58, 1); }
-.client-tile.active { background: linear-gradient(145deg, #fff 50%, #fff4e9); }
+.client-tile.active { background: rgba(16, 185, 129, .11); }
 .client-tile.activated .pill, .client-tile.activated input { animation: badge-enter 230ms var(--motion-ease) both; }
 #global-status i, .breaker-reset + .pill i, .pill.warn i { position: relative; }
 #global-status.good i::after, #global-status.warn i::after, .pill.warn i::after {

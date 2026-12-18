@@ -7,11 +7,11 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 8px;
-  border: 1px solid #ecd2b0;
-  border-radius: 20px;
-  background: #fff8eb;
-  color: #785024;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--orange-tint);
+  color: var(--orange-ink);
   font: 10px var(--mono);
   white-space: nowrap;
 }
@@ -130,16 +130,16 @@
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
   gap: 7px;
-  padding: 6px 7px;
-  border: 1px solid #ecdfce;
-  border-radius: 8px;
-  background: #ffffffbd;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: var(--surface-soft, #f6f0e6);
 }
 .auth-models > div { min-width: 0; }
 .auth-models small { display: block; font-size: 9px; }
 .auth-models strong { display: block; font-size: 12px; overflow-wrap: anywhere; }
 .auth-models .icon { width: 13px; height: 13px; color: var(--gold); }
-.auth-candidates { min-width: 0; border-left: 1px solid #ecdfce; padding: 1px 0 0 12px; }
+.auth-candidates { min-width: 0; border-left: 1px solid var(--line-subtle, var(--line)); padding: 1px 0 0 14px; }
 .auth-candidates h3 { font-size: 12px; margin-bottom: 6px; }
 .auth-candidates > small { font-size: 9px; display: block; margin-top: 6px; }
 .auth-candidate { margin: 0 0 5px; }
@@ -153,10 +153,10 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 9px;
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  background: #fffaf1;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--surface-soft, #f6f0e6);
   font-size: 11px;
   overflow-wrap: anywhere;
 }

@@ -1,45 +1,54 @@
-# Zrouter v1.2.0
+# Zrouter V3.0.0
 
-**测的是你选中的 API 线路。比的是分词、协议、输出边界和可自动判分的能力。**
+Zrouter 是运行在 macOS 和 Windows 上的本地 AI 请求路由器。你可以为 Claude Code、Codex CLI 和 Gemini CLI 分别设置主线路与备用线路，按模型分流，也可以单独测试第三方 API 的模型特征，无需接管客户端。
 
-Zrouter 是面向 Windows 与 macOS 的本地 AI API 路由器，基于 CC Switch 的 Rust 路由内核。它可以接管 Claude Code、Codex CLI、Gemini CLI，也可以在完全不接管客户端的情况下单独鉴定第三方线路宣称的模型。
+**V3.0.0 重点解决长对话里的重复上传。** 同一张截图可能随每轮历史消息再次发送。现在可以查看单次请求和整个会话的上传量，分清文件首传、重试和失败各花了多少流量，再按线路选择优化方式。
 
-[v1.2.0 发布说明](https://github.com/zxa1one/Zrouter/releases/tag/v1.2.0) · [历史版本](https://github.com/zxa1one/Zrouter/releases) · [模型鉴真怎么做](#模型鉴真) · [源码与打包](#源码与打包)
+[下载安装包与 SHA-256 校验值](https://github.com/zxa1one/Zrouter/releases/latest) · [更新日志](CHANGELOG.md) · [使用指南](#使用) · [模型鉴真](#模型鉴真) · [源码与打包](#源码与打包)
 
-| 平台 | 安装包 |
+## 下载与升级
+
+| 平台 | 在 Release 的 Assets 中选择 | 安装说明 |
+| --- | --- | --- |
+| macOS 12+ · Apple Silicon | `Zrouter-3.0.0-macos-arm64.dmg` | 将应用拖入「应用程序」。使用 ad hoc 签名，未经 Apple 公证。 |
+| Windows 10 / 11 · x64 | `Zrouter-3.0.0-windows-x64-setup.exe` | 按当前用户安装，依赖 Microsoft Edge WebView2。安装包未签名。 |
+
+从 v1.2.0 升级时，先断开接管，确认客户端配置已恢复，再完全退出旧版。备份数据目录（macOS 为 `~/.zrouter`，Windows 为 `%USERPROFILE%\.zrouter`）后安装新版。首次启动会自动迁移数据库，旧记录缺少的流量字段会留空。请妥善保管备份。
+
+首次使用可在「线路与备用队列」添加供应商，在控制中心勾选客户端并启用路由。建议先保留默认的智能模式，用一段日常对话查看效果。遇到线路兼容问题时，切到原始模式即可关闭流量优化，无需降级。
+
+## 网络流量优化与监控
+
+### 四种模式怎么选
+
+| 模式 | 适用场景 | 图片和请求处理 |
+| --- | --- | --- |
+| 智能（默认） | 代码截图、设计稿、长对话 | 保留原分辨率，只做无损图片优化，按上游能力压缩请求体或复用上下文。 |
+| 原始 | 排查兼容性、建立对照 | 只记录流量，关闭优化改写和能力探测。 |
+| 省流 | 热点或限量网络 | 可将长边缩至 1568 像素，并对适合的图片使用有损 JPEG。小字和细线可能变模糊，建议先预览。 |
+| 自定义 | 需要分别控制尺寸和画质 | 独立设置缩放和 JPEG 转换，可在本地预览效果。 |
+
+### 为什么有些线路仍会重复上传
+
+| 上游能力 | Zrouter 如何处理 |
 | --- | --- |
-| Windows 10 / 11 · x64 | [下载 Windows 安装程序](https://github.com/zxa1one/Zrouter/releases/download/v1.2.0/Zrouter-1.2.0-windows-x64-setup.exe)，使用 Microsoft Edge WebView2 |
-| macOS 12+ · Apple Silicon | [下载 macOS DMG](https://github.com/zxa1one/Zrouter/releases/download/v1.2.0/Zrouter-1.2.0-macos-arm64.dmg) |
+| OpenAI Responses 支持增量上下文 | 有可靠会话标识、允许存储且上轮完整结束时，才可通过 `previous_response_id` 接续。尊重客户端的 `store=false`。 |
+| Responses 支持同源 `/v1/files` | **默认关闭**。按账号和端点授权后，首次上传文件，同一会话后续可复用 `file_id`。清理本地缓存不会删除远端文件，留存和删除由上游控制。 |
+| 无状态网关 | 仍需发送完整历史。支持 gzip 或 zstd 时可压缩请求体，拒收压缩时主要依靠图片优化。本地缓存命中只表示少做了处理。 |
+| Claude Messages、Chat Completions、Gemini Native | 可按兼容性优化图片和压缩请求体，保留各自的历史消息与工具调用结构。 |
 
-Windows 安装包按当前用户安装。托盘入口位于任务栏通知区，macOS 入口位于菜单栏。
+Zrouter 按供应商、端点、账号、协议和模型记录兼容性，手动策略优先。遇到临时 502 时会让相关优化进入冷却，在可安全重试时回退。遇到 429 时会考虑 `Retry-After`。文件上传、兼容回退和切换线路共用次数、字节与时间限制，避免反复发送大请求。
 
-[SHA-256 校验清单](https://github.com/zxa1one/Zrouter/releases/download/v1.2.0/SHA256SUMS.txt) · Windows 安装包未签名，macOS 应用使用 ad hoc 签名，未经 Apple 公证。升级前请先断开接管并退出旧版。
+### 如何读懂流量面板
 
-## v1.2.0 更新
+1. 在「流量监控与优化」查看今日、最近 24 小时或近 7 天的排行，定位上传量高的会话和供应商。可为单次请求、会话、每小时和每日设置提醒，提醒不会中断任务。
+2. 打开请求明细，核对实际生效的策略、首次错误、回退原因和最终结果。文件首传、失败与重试都会消耗带宽，额外开销超过节省量时，净节省会显示负值。
+3. 将上传与下载分开看。TCP/TLS 开销是估算值，应用统计与代理软件、运营商计量可能不同。上传量下降也不代表模型 token 费用同比下降。
 
-- **模型鉴真 2.0 升级**。新增 Anthropic / Gemini 黑盒签名回放与篡改验证（`sig-replay-valid` / `sig-replay-tampered`），输出截断检测扩展至 Responses、Chat Completions、Messages、Gemini 四种协议；候选家族差距过小时给出接近提示；鉴真历史改为 SQLite 持久化（自动迁移旧版 `localStorage`），多轮盲测采用多数裁决 + 向量中位数 + 稳定性评级融合判定，不再因单轮「证据不足」提前中断。
-- **实时日志筛选与双线 A/B 对照**。控制中心日志区新增「仅看报错」、HTTP 状态筛选、近 7 天展开与分页，并在输入筛选词时保留焦点；请求详情弹窗支持手动并行双线 A/B 对照测试；主线路与线路列表新增 24h 成功率劣化提示徽标。
-- **菜单栏图标与快捷面板焕新**。macOS 菜单栏图标升级为 `22pt` 无留白特写线条风头像（深浅色菜单栏共用同一套：未接管黑白模板色、使用中炽橙 `#F26B1D`、告警左上角红点 `#EF4444`）；点击菜单栏图标可直接查看当前使用线路、上游模型、协议、生成速率（`tok/s`）、TTFT、域名、今日请求/费用/缓存命中率，并支持三端切换、一键切线与解除熔断。
-- **设置与稳定性修复**。新增手动「检查更新」按钮；修复关闭单线熔断保护后仍误标 `is_healthy = 0` 的问题；`z_replay` 补齐真实监听端口防自回环校验并返回耗时；零缓存时隐藏误导性的缓存节省估值；删除线路时清理遗留 `zrouter.primary.<app>` 配置；消除 macOS `WKWebView` 浅色立绘切页时的溶底白底问题；公开构建脚本新增私人素材硬门禁。
+**实测范围**　一次 macOS 测试中，12 次 Codex 纯文字请求全部成功且未重试。智能模式使用 gzip 后，合计请求体从约 9.82 MiB 降至 4.88 MiB，减少约 50%。这组样本没有多图、增量上下文或远端文件复用，无法据此预测其他线路的效果。
 
-## v1.1.3 更新
+**已知限制**　旧会话排行可能在诊断导出中保留完整会话标识，请勿公开上传原始诊断文件。部分首 Token 计时可能取到首个网络包，24 小时趋势图可能少显示最早一小时。
 
-- **界面去框化精简与 5 页导航**。移除与控制中心重复的「用量统计与日志」独立页，控制中心实时日志标题栏直接展示今日估算费用、今日缓存命中率与一键导出 CSV；点击任意日志行仍可查看脱敏报文与跨线路重放。
-- **消除冗余卡片边框与双客户端切换器**。将「启用路由时接管的客户端」四格大框收拢为单行无框「接管范围」胶囊条；主线路 Base URL / API Key 改为无框发丝分隔行，指标区重构为单排 5 列柔底条，备用队列故障转移开关合入标题行，立绘舞台缩小并无缝融底。
-- **全新头像图标与双主题交互动效**。macOS 与 Windows 应用图标升级为全新高清头像；界面左上角品牌头像随浅色 / 深蓝暗夜主题平滑交叉淡入淡出自动切换；全站控件补充细腻交互微动效与 280ms 主题切换过渡（完整支持系统减少动态效果）。
-- **前端细节修复**。修复编辑线路后测速缓存 Key 不一致导致的旧状态残留，以及非 Tauri 环境下抓包上限初始化缺少守卫的问题。
-
-## v1.1.2 更新
-
-- **区分余额不足和权限错误**。上游明确返回 `insufficient balance` 或「余额不足」时，Codex、实时日志、请求详情、测速及模型列表拉取会给出中文提示。普通 HTTP 403 和笼统的 `billing_error` 保留原有原因。遇到余额提示，请检查上游账户余额和当前 API Key 的额度。
-- **更容易判断主线路何时恢复**。控制中心与线路页显示熔断原因、失败次数和剩余冷却时间。点击「强制重试当前线路」可发送一次轻量探活。关闭自动故障转移时，可单独设置是否保留熔断保护。
-- **代理报错和脱敏**。本地代理提示统一使用 Zrouter 名称。上游 HTTP 错误正文写入请求日志前会过滤已知的长密钥。日志列表仅接收余额不足标记，错误详情按需查看。
-
-## v1.1.0 更新
-
-- **多轮鉴真**。指定线路和模型，连续跑 1、3 或 5 轮随机题。对照本机历史和用户录制的官方基准，检查同一配置的指纹与能力是否稳定。
-- **请求诊断**。在实时日志中查看脱敏报文，手动指定另一条线路与模型重放。新增近 24 小时的请求质量和缓存、分流节省估算。
-- **桌面操作**。记住上次查看的客户端，保留独立的接管勾选。扩大顶部、侧边空白和底栏拖动区域。质量提醒不会自动改变主线或模型。
 
 ## 模型鉴真
 
@@ -137,7 +146,9 @@ Windows 安装包按当前用户安装。托盘入口位于任务栏通知区，
 
 **Apple Silicon macOS**：执行 `npm ci` 和 `APPLE_SIGNING_IDENTITY=- npm run build:release:mac`，生成 `src-tauri/target/release/bundle/macos/Zrouter.app`。使用 `tests/verify-app.zsh /path/to/Zrouter.app` 验证 arm64、签名、默认端口和隔离启动。
 
-**本地回归**：运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml --features test-hooks --lib route_desktop:: -- --test-threads=1`。鉴真 Mock 覆盖原生协议、跨厂结构、档位降级、上游限流、异常用量、截断差异和报告脱敏，不需要真实 API Key。
+**版本一致性检查**：运行 `npm run check:version`（即 `node scripts/check-version-sync.cjs`）验证 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 与 `src-tauri/tauri.conf.json` 版本一致且私人素材未被追踪。
+
+**本地回归**：运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml --features test-hooks --lib -- route_desktop:: traffic_optimizer:: --test-threads=1` 和 `node tests/appearance-smoke.cjs`。鉴真与流量优化 Mock 覆盖原生协议、跨厂结构、档位降级、上游限流、502 冷却回退、文件授权隔离与报告脱敏，不需要真实 API Key。
 
 CC Switch 内核来自 [farion1231/cc-switch](https://github.com/farion1231/cc-switch)，基线提交 [be22dca](https://github.com/farion1231/cc-switch/commit/be22dca0b13d610644c7e6fc63f75f4ca08dc02d)，保留其版权声明及 [MIT 许可证](LICENSE)。
 

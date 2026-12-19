@@ -124,6 +124,10 @@ pub(super) async fn z_delete_line(
         .remove_from_failover_queue(&app, &id)
         .await?;
     state.db.delete_provider(&app, &id)?;
+    if control::preferred_primary(&state.db, &app).as_deref() == Some(id.as_str()) {
+        let key = format!("zrouter.primary.{}", app.as_str());
+        let _ = state.db.delete_setting(&key);
+    }
     super::balance::clear(&state.db, &app, &id)?;
     super::routing::remove_split_target(&state.db, &app, &id)?;
     Ok(())
@@ -773,6 +777,21 @@ impl LineTraffic {
     pub(super) fn latency(&self) -> Option<u64> {
         self.metrics.as_ref().map(|metrics| metrics.latency)
     }
+
+    pub(super) fn ttft(&self) -> Option<u64> {
+        self.metrics
+            .as_ref()
+            .and_then(|metrics| metrics.first_token_ms)
+    }
+
+    pub(super) fn speed(&self) -> Option<f64> {
+        let metrics = self.metrics.as_ref()?;
+        let ttft = metrics.first_token_ms?;
+        if metrics.output == 0 || metrics.latency <= ttft {
+            return None;
+        }
+        Some(metrics.output as f64 / ((metrics.latency - ttft) as f64 / 1000.0))
+    }
 }
 
 pub(super) fn traffic(db: &Database) -> Result<Traffic, crate::AppError> {
@@ -1090,6 +1109,60 @@ pub(super) async fn z_copy_url(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
+    let clean = tag.trim().trim_start_matches(['v', 'V']);
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch_part = parts.next()?.split(['-', '+']).next()?;
+    let patch = patch_part.parse().ok()?;
+    Some((major, minor, patch))
+}
+
+#[tauri::command]
+pub(super) async fn z_check_update() -> Result<Value, String> {
+    let current = env!("CARGO_PKG_VERSION");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent(concat!("Zrouter/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|_| "无法初始化更新检查客户端。".to_string())?;
+    let response = client
+        .get("https://api.github.com/repos/zxa1one/Zrouter/releases/latest")
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|_| "检查更新失败，请检查网络连接。".to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("GitHub 返回 HTTP {}，请稍后再试。", response.status().as_u16()));
+    }
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|_| "无法解析 GitHub Release 响应。".to_string())?;
+    let tag = body["tag_name"].as_str().unwrap_or_default();
+    let latest = tag.trim_start_matches(['v', 'V']);
+    let url = body["html_url"]
+        .as_str()
+        .filter(|s| s.starts_with("https://github.com/"))
+        .unwrap_or("https://github.com/zxa1one/Zrouter/releases");
+    let has_update = match (parse_semver(current), parse_semver(tag)) {
+        (Some(c), Some(l)) => l > c,
+        _ => false,
+    };
+    let notes = body["body"]
+        .as_str()
+        .map(|s| s.chars().take(400).collect::<String>())
+        .unwrap_or_default();
+    Ok(json!({
+        "current": current,
+        "latest": latest,
+        "hasUpdate": has_update,
+        "url": url,
+        "notes": notes,
+    }))
 }
 
 #[tauri::command]

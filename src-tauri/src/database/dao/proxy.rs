@@ -547,8 +547,8 @@ impl Database {
         } else {
             // 失败：增加失败计数
             let failures = current.unwrap_or(0) + 1;
-            // 使用传入的阈值而非硬编码
-            let healthy = if failures >= failure_threshold { 0 } else { 1 };
+            // failure_threshold == 0 表示关闭熔断保护，不应误标为不健康
+            let healthy = if failure_threshold > 0 && failures >= failure_threshold { 0 } else { 1 };
             (healthy, failures)
         };
 

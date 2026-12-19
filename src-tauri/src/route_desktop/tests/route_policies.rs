@@ -336,6 +336,7 @@ async fn exact_glob_and_default_rewrite_before_conversion_and_split_keeps_the_pr
     let packet = diagnostics::z_packet(id.clone(), "claude".into(), "primary".into()).unwrap();
     assert!(packet["response"].as_str().unwrap().contains("msg_main"));
     let result = diagnostics::replay(
+        None,
         &state,
         id,
         "claude".into(),
@@ -346,6 +347,7 @@ async fn exact_glob_and_default_rewrite_before_conversion_and_split_keeps_the_pr
     .await
     .unwrap();
     assert_eq!(result["status"], 200, "{result}");
+    assert!(result["elapsedMs"].as_u64().is_some(), "{result}");
     assert_eq!(hits.lock().unwrap().last().unwrap(), "manual-model");
     assert_eq!(
         super::super::control::preferred_primary(&state.db, &app).as_deref(),

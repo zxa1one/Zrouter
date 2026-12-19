@@ -21,13 +21,52 @@ function createModelAuthenticity({ invoke, notice, openDialog, render, apps, for
   let mounted;
   const storageKey = "zrouter.auth.history.v3";
   let history = [];
+  let historyLoaded = false;
   try {
     const saved=JSON.parse(localStorage.getItem(storageKey));
     if(Array.isArray(saved)) history=saved.filter(r=>r && Array.isArray(r.vector)).slice(0,50);
   } catch {}
+  async function loadHistory(){
+    if (historyLoaded) return;
+    historyLoaded = true;
+    try {
+      const stored = await invoke("z_authenticity_history");
+      if (Array.isArray(stored) && stored.length) {
+        history = stored.filter(r=>r && Array.isArray(r.vector)).slice(0,50);
+      } else if (history.length) {
+        await invoke("z_save_authenticity_history", { entries: history });
+      }
+      render();
+    } catch {}
+  }
   function saveHistory(){
-    try {localStorage.setItem(storageKey,JSON.stringify(history))}
-    catch {notice("无法保存鉴真历史，仅本次会话可见")}
+    try {localStorage.setItem(storageKey,JSON.stringify(history))} catch {}
+    invoke("z_save_authenticity_history", { entries: history }).catch(()=>{});
+  }
+  function clearHistory(){
+    history=[];
+    try {localStorage.removeItem(storageKey)} catch {}
+    invoke("z_clear_authenticity_history").catch(()=>{});
+  }
+  function median(nums){
+    const valid = nums.filter(n=>typeof n==="number" && Number.isFinite(n)).sort((a,b)=>a-b);
+    if (!valid.length) return null;
+    const mid = Math.floor(valid.length / 2);
+    return valid.length % 2 ? valid[mid] : Math.round((valid[mid-1] + valid[mid]) / 2);
+  }
+  function fuseBatch(recent){
+    if (!recent.length) return null;
+    const counts = new Map();
+    for (const r of recent) {
+      const prev = counts.get(r.verdict) || { count: 0, title: r.title };
+      prev.count += 1;
+      counts.set(r.verdict, prev);
+    }
+    const [topVerdict, top] = [...counts.entries()].sort((a,b)=>b[1].count-a[1].count)[0];
+    const dims = [0,1,2,3].map(j=>median(recent.map(r=>r.vector[j])));
+    const ratio = top.count / recent.length;
+    const stability = ratio === 1 ? "稳定" : ratio >= 0.6 ? "轻微波动" : "存在分歧";
+    return { verdict: topVerdict, title: top.title, count: top.count, total: recent.length, dims, stability };
   }
   function remember(report,options,batch,round){
     const {target,token,ability,conclusion,baselineDiff}=report;
@@ -47,10 +86,10 @@ function createModelAuthenticity({ invoke, notice, openDialog, render, apps, for
     if(node.dataset.stamp===stamp)return;
     node.dataset.stamp=stamp;
     const recent=history.filter(r=>r.batch===history[0]?.batch);
-    const changed=new Set(recent.map(r=>r.verdict)).size>1;
-    node.innerHTML='<div class="section-head">'+sectionTitle("鉴真历史 · 本机最近 50 轮","authenticity")+
+    const fusion=fuseBatch(recent);
+    node.innerHTML='<div class="section-head">'+sectionTitle("鉴真历史 · SQLite 最近 50 轮","authenticity")+
       '<button type="button">清空历史</button></div><p class="auth-help">'+
-      (recent.length?'最近一批已完成 '+recent.length+' 轮 · '+(changed?'各轮结论有差异，请复核':'同一结论 '+recent.length+' 次')+' · 上方详情和导出仅对应最近一次报告。':'每轮独立出题，仅保存摘要。')+
+      (fusion?'本批融合（'+fusion.total+' 轮 · '+fusion.stability+'）：多数结论「'+html(fusion.title)+'」 '+fusion.count+'/'+fusion.total+' · 中位指纹 ['+fusion.dims.map(number).join(", ")+'] · 上方详情和导出仅对应最近一轮。':'每轮独立出题，摘要自动持久化到本机 SQLite。')+
       '</p><div class="history-list">'+history.map((r,i)=>{
         const prev=history.slice(i+1).find(h=>h.key===r.key);
         const delta=prev?r.vector.map((n,j)=>n==null||prev.vector[j]==null?"—":tokenSign(n-prev.vector[j])).join(", "):"";
@@ -58,7 +97,7 @@ function createModelAuthenticity({ invoke, notice, openDialog, render, apps, for
           '</strong> '+pill(r.title,moods[r.verdict])+'<br><small>'+html(r.time+' · 第 '+r.round+' 轮 · 能力子项 '+r.score+' · 指纹 ['+r.vector.map(number).join(", ")+']'+
           (prev?' · 较上次同配置 ['+delta+'] · 上次能力 '+prev.score:"")+(r.reference?' · '+r.reference+' '+number(r.similarity)+'%':""))+'</small></div>';
       }).join("")+'</div>';
-    node.querySelector("button").onclick=()=>{history=[];saveHistory();drawHistory(root)};
+    node.querySelector("button").onclick=()=>{clearHistory();drawHistory(root)};
   }
 
 
@@ -184,7 +223,7 @@ function createModelAuthenticity({ invoke, notice, openDialog, render, apps, for
     if (current) {
       const configured = formats[current.line.format] || current.line.format;
       const effective = state.protocol ? `${protocolNames[state.protocol]}（线路配置 ${configured}）` : configured;
-      status.textContent = effective + " · 最多 "+(17*state.rounds)+" 条探针（另计限流重试），按轮计费，录制基准仅跑一轮。";
+      status.textContent = effective + " · 最多 "+(19*state.rounds)+" 条探针（含签名回放与离群复测，限流另计），按轮计费。";
     }
     else if (state.lines.length) status.textContent="请选择要鉴定的线路并核对模型。";
     else if (!status.querySelector("button")) status.innerHTML = '<button type="button" data-auth-action="routes">先添加线路</button>';
@@ -277,7 +316,7 @@ function createModelAuthenticity({ invoke, notice, openDialog, render, apps, for
       '</strong><small>' + html(conclusion.tier) + '</small></div></div><p>' + html(conclusion.reason) +
       '</p><small class="auth-target-line">' + html(targetLabel + configured) +
       ' · ' + report.exchanges.length + ' 次请求</small>' + prefixNotice(token) +
-      (report.ignoredOutputCap ? gatewayNotice("上游忽略 max_output_tokens（常见于伪官/逆向网关剥离参数）") : "") +
+      (report.ignoredOutputCap ? gatewayNotice("上游忽略输出上限参数（常见于伪官/逆向网关剥离参数）") : "") +
       recheckNotice(token.recheck) + (failure ? failureSummary(failure, failed) : "") +
       '</div><aside class="auth-candidates"><h3>候选模型家族</h3>' +
       (candidateBars || '<p class="auth-help">暂无足够的候选证据。</p>') +
@@ -319,7 +358,7 @@ function createModelAuthenticity({ invoke, notice, openDialog, render, apps, for
     };
     const sample = (name, row) => '<dt>' + name + '</dt><dd>input_tokens ' + number(row.inputTokens) +
       ' · cached_tokens ' + number(row.cachedTokens) + ' · Δ ' + number(row.delta) + '</dd>';
-    return '<div class="auth-recheck" role="status">' + pill(labels[recheck.outcome], recheck.outcome === "repeated" ? "bad" : "warn") +
+    return '<div class="auth-recheck" role="status">' + pill(labels[recheck.outcome] || "分词离群复测", recheck.outcome === "repeated" ? "bad" : "warn") +
       '<dl>' + sample("初测 · " + html(recheck.first.label), recheck.first) + sample("复测", recheck.repeat) + '</dl></div>';
   }
 
@@ -407,6 +446,7 @@ function createModelAuthenticity({ invoke, notice, openDialog, render, apps, for
 
   async function loadBaselines(newId) {
     try {
+      await loadHistory();
       state.baselines = await invoke("z_authenticity_baselines");
       if (newId) state.baselineId = newId;
       else if (!state.baselines.some((row) => row.id === state.baselineId)) state.baselineId = "";
@@ -472,7 +512,7 @@ function createModelAuthenticity({ invoke, notice, openDialog, render, apps, for
       const report = await invoke("z_run_authenticity", { options:{...options,runId:id}, progress });
       state.report = report;
       if(report.conclusion.verdict!=="cancelled") remember(report,options,batch,round);
-      if(state.stopping || ["cancelled","inconclusive"].includes(report.conclusion.verdict) || round===total){
+      if(state.stopping || report.conclusion.verdict==="cancelled" || round===total){
         notice(report.conclusion.title,true);
         if (report.baselineSave?.profile) await loadBaselines(report.baselineSave.profile.id);
         break;

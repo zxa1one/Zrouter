@@ -531,6 +531,8 @@ pub(super) struct Observation {
     pub thought_block: bool,
     pub signature_valid: bool,
     pub signature_present: bool,
+    pub captured_signature: Option<String>,
+    pub captured_gemini_call: Option<Value>,
     pub gemini_function: bool,
     pub responses_created: bool,
     pub responses_delta: bool,
@@ -579,6 +581,8 @@ impl Observation {
             thought_block: false,
             signature_valid: false,
             signature_present: false,
+            captured_signature: None,
+            captured_gemini_call: None,
             gemini_function: false,
             responses_created: false,
             responses_delta: false,
@@ -597,6 +601,13 @@ impl Observation {
             .is_some_and(|s| (200..300).contains(&s))
             && self.exchange.error.is_none()
             && self.exchange.error_shape.is_none()
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(wire: Wire, probe: &Probe, status: u16) -> Self {
+        let mut obs = Self::new(wire, probe, Value::Null);
+        obs.exchange.status = Some(status);
+        obs
     }
 
     pub fn matching_wire(&self) -> bool {
@@ -813,8 +824,12 @@ impl Observation {
                     self.read_finish(&candidate["finishReason"], sse);
                     for part in list(&candidate["content"]["parts"]) {
                         self.read_signature(&part["thoughtSignature"]);
-                        self.gemini_function |= part["functionCall"]["name"] == "record_marker"
+                        let matched_call = part["functionCall"]["name"] == "record_marker"
                             && part["functionCall"]["args"]["marker"] == "ivory-17";
+                        if matched_call {
+                            self.captured_gemini_call = Some(part["functionCall"].clone());
+                        }
+                        self.gemini_function |= matched_call;
                         if part["thought"] == true {
                             push_text(&mut self.thoughts, &part["text"]);
                         } else {
@@ -894,9 +909,13 @@ impl Observation {
     fn read_signature(&mut self, signature: &Value) {
         if let Some(text) = signature.as_str().filter(|s| !s.is_empty()) {
             self.signature_present = true;
-            self.signature_valid |= [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD]
+            let valid = [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD]
                 .iter()
                 .any(|encoding| encoding.decode(text).is_ok_and(|bytes| bytes.len() >= 16));
+            if valid && self.captured_signature.is_none() {
+                self.captured_signature = Some(text.to_owned());
+            }
+            self.signature_valid |= valid;
         }
     }
 }

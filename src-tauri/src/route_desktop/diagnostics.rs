@@ -221,6 +221,7 @@ pub(super) fn z_packet(id: String, app: String, provider: String) -> Option<Valu
 
 #[tauri::command]
 pub(super) async fn z_replay(
+    handle: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     id: String,
     app: String,
@@ -228,9 +229,10 @@ pub(super) async fn z_replay(
     target: String,
     model: String,
 ) -> Result<Value, String> {
-    replay(&state, id, app, provider, target, model).await
+    replay(Some(&handle), &state, id, app, provider, target, model).await
 }
 pub(super) async fn replay(
+    handle: Option<&tauri::AppHandle>,
     state: &AppState,
     id: String,
     app: String,
@@ -245,6 +247,26 @@ pub(super) async fn replay(
     let model = model.trim();
     if model.is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
         return Err("请指定重放模型".into());
+    }
+    let config = state.db.get_global_proxy_config().await?;
+    // 校验目标线路未指向 Zrouter 本地监听地址，防止重放形成自转发环路
+    crate::proxy::upstream_guard::reject_self_forwarding(
+        &line.endpoint,
+        &config.listen_address,
+        config.listen_port,
+    )
+    .await
+    .map_err(|_| "目标线路指向 Zrouter 本地监听，无法重放".to_string())?;
+    if let Ok(status) = state.proxy_service.get_status().await {
+        if status.running && status.port != config.listen_port {
+            crate::proxy::upstream_guard::reject_self_forwarding(
+                &line.endpoint,
+                &status.address,
+                status.port,
+            )
+            .await
+            .map_err(|_| "目标线路指向 Zrouter 本地监听，无法重放".to_string())?;
+        }
     }
     let mut body: Value = serde_json::from_str(packet["incoming"].as_str().unwrap_or_default())
         .map_err(|_| "报文不完整")?;
@@ -276,7 +298,6 @@ pub(super) async fn replay(
         upstream_model: model.into(),
         original_model: model.into(),
     };
-    let config = state.db.get_global_proxy_config().await?;
     let server = ProxyServer::new_with_failover_state(
         ProxyConfig {
             listen_address: config.listen_address,
@@ -284,7 +305,7 @@ pub(super) async fn replay(
             ..Default::default()
         },
         state.db.clone(),
-        None,
+        handle.cloned(),
         None,
     );
     let request = Request::post(path)
@@ -292,6 +313,7 @@ pub(super) async fn replay(
         .body(Body::from(body.to_string()))
         .map_err(|_| "无效请求")?;
     // Internal router only. No client-controlled headers can select a replay target.
+    let started = std::time::Instant::now();
     let send = async {
         let mut router = server.build_router();
         let reply = tower::Service::call(&mut router, request)
@@ -307,9 +329,14 @@ pub(super) async fn replay(
             bytes.extend_from_slice(&chunk[..n]);
             truncated |= n < chunk.len();
         }
-        Ok(
-            json!({"status":status,"truncated":truncated,"text":scrub(&String::from_utf8_lossy(&bytes),&[line.key])}),
-        )
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let text = scrub(&String::from_utf8_lossy(&bytes), &[line.key]);
+        Ok(json!({
+            "status": status,
+            "truncated": truncated,
+            "elapsedMs": elapsed_ms,
+            "text": text,
+        }))
     };
     tokio::time::timeout(Duration::from_secs(180), TARGET.scope((app, target), send))
         .await
@@ -332,6 +359,10 @@ pub(crate) fn estimate(
     }
     let cache = input.and_then(|price| {
         let n = Decimal::from(usage.cache_read_tokens) + Decimal::from(usage.cache_creation_tokens);
+        // 零缓存读写请求不计入 cacheCount，避免虚高缓存命中次数统计
+        if n.is_zero() {
+            return None;
+        }
         let rate = log.cost_multiplier.parse::<Decimal>().ok()?;
         ((price * n / Decimal::from(1_000_000) - cost.cache_read_cost - cost.cache_creation_cost)
             * rate)
@@ -389,4 +420,45 @@ fn packet_scrubs_credentials_and_keeps_prompt() {
         .as_str()
         .unwrap()
         .starts_with("ping"));
+}
+
+#[test]
+fn estimate_omits_zero_cache_savings() {
+    let db = Database::memory().unwrap();
+    let mut log = RequestLog {
+        request_id: "zero-cache".into(),
+        provider_id: "p1".into(),
+        app_type: "claude".into(),
+        model: "claude-test".into(),
+        request_model: "claude-test".into(),
+        pricing_model: "claude-test".into(),
+        usage: crate::proxy::usage::parser::TokenUsage {
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            reasoning_tokens: 0,
+            model: Some("claude-test".into()),
+            message_id: None,
+        },
+        cost: Some(crate::proxy::usage::calculator::CostBreakdown {
+            input_cost: Decimal::new(1, 3),
+            output_cost: Decimal::new(2, 3),
+            cache_read_cost: Decimal::ZERO,
+            cache_creation_cost: Decimal::ZERO,
+            total_cost: Decimal::new(3, 3),
+        }),
+        latency_ms: 100,
+        first_token_ms: Some(50),
+        status_code: 200,
+        error_message: None,
+        session_id: None,
+        provider_type: None,
+        is_streaming: false,
+        cost_multiplier: "1".into(),
+    };
+    assert_eq!(estimate(&db, &log, Some(Decimal::new(3, 0)), None).0, None);
+    log.usage.cache_read_tokens = 500;
+    assert!(estimate(&db, &log, Some(Decimal::new(3, 0)), None).0.is_some());
 }

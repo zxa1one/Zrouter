@@ -193,7 +193,7 @@ code, pre, .terminal, .engine { font-family: var(--mono); }
   height: clamp(210px, calc(100vh - 465px), 305px);
   border: 0;
   border-radius: 14px;
-  overflow: hidden;
+  overflow: visible;
   background: transparent;
   box-shadow: none;
 }
@@ -208,6 +208,7 @@ code, pre, .terminal, .engine { font-family: var(--mono); }
   object-fit: contain;
   object-position: center center;
 }
+.stage-media video { border-radius: 12px; overflow: hidden; }
 .stage-media[data-blend=true] { mix-blend-mode: multiply; }
 #mascot-check {
   position: absolute;

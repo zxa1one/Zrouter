@@ -21,6 +21,8 @@ use crate::{AppState, Database};
 
 const PROFILE_VERSION: u32 = 1;
 const BASELINE_KEY: &str = "zrouter.model_authenticity.fingerprints_v1";
+const HISTORY_KEY: &str = "zrouter.model_authenticity.history_v1";
+const MAX_HISTORY: usize = 50;
 const MAX_BASELINES: usize = 50;
 const RUN_TIMEOUT: Duration = Duration::from_secs(480);
 const DEFAULT_COOLDOWN_MS: u64 = 1_200;
@@ -417,7 +419,10 @@ impl<F: Fn(&LogEntry)> Runner<'_, F> {
         let upstream_blocked =
             sample.rate_limited || matches!(sample.status, Some(300..=399 | 401 | 403 | 500..=599));
         let baseline_rejected = probe.id == "token-base" && !result.ok();
-        if probe.id != "token-recheck" && !sample.optional_rejected && (transport_failure || upstream_blocked || baseline_rejected)
+        if probe.id != "token-recheck"
+            && !probe.id.starts_with("sig-replay-")
+            && !sample.optional_rejected
+            && (transport_failure || upstream_blocked || baseline_rejected)
         {
             let status = sample.status.map_or_else(|| "未响应".into(), |code| format!("HTTP {code}"));
             let detail = if sample.rate_limited { " · 上游仍在限流" } else { "" };
@@ -497,6 +502,24 @@ async fn execute(
         Some(probe) => runner.send(&probe).await,
         None => None,
     };
+    let mut sig_replay: Option<(Option<Observation>, Option<Observation>)> = None;
+    if let Some(reply) = native.as_ref().filter(|r| r.ok() && r.signature_valid) {
+        if let Some(sig) = reply.captured_signature.as_deref() {
+            if let Some([valid_probe, tampered_probe]) = probes::signature_replay_probes(
+                target.wire,
+                &target.line.model,
+                (!reply.thoughts.is_empty()).then_some(reply.thoughts.as_str()),
+                sig,
+                reply.captured_gemini_call.as_ref(),
+            ) {
+                runner.total += 2;
+                runner.log("probe", "执行思考签名黑盒回放验签（原样 vs 篡改 1 字节）");
+                let v = runner.send(&valid_probe).await;
+                let t = runner.send(&tampered_probe).await;
+                sig_replay = Some((v, t));
+            }
+        }
+    }
     let stream = runner.send(&probes::stream(target.wire)).await;
     let mut boundaries = Vec::new();
     for probe in &probes::boundaries(target.wire) {
@@ -543,15 +566,28 @@ async fn execute(
             feature.detail = "协议正常豁免 · 当前协议或推理模型无需返回 top_logprobs".into();
         }
     }
-    let ignored_output_cap = evidence::ignores_responses_cap(&boundaries);
+    let ignored_output_cap = evidence::ignores_output_cap(&boundaries);
     let boundaries: Vec<_> = boundaries.iter().map(|(cap, reply)| {
         evidence::boundary(*cap, reply.as_ref(), ignored_output_cap, redact)
     }).collect();
     let boundary_anomaly = boundaries.iter().all(|row| row.mark == evidence::Mark::Mismatch);
     let boundary_verified = boundaries.iter().all(|row| row.mark == evidence::Mark::Present);
     protocol.features.extend(boundaries);
+    let mut sig_tampered_accepted = false;
+    if let Some((v, t)) = sig_replay.as_ref() {
+        if let Some((feature, failed)) = evidence::signature_replay_feature(v.as_ref(), t.as_ref()) {
+            sig_tampered_accepted = failed;
+            protocol.features.push(feature);
+        }
+    }
     let stats = stream.as_ref().and_then(StreamStats::read);
     let mut signals = Vec::new();
+    if sig_tampered_accepted {
+        signals.push("签名篡改回放未被上游拒绝");
+    }
+    if assessment::close_candidates(vector, task.baseline) {
+        signals.push("候选分词距离接近 · 建议录制官方基准");
+    }
     if protocol.foreign {
         signals.push("跨协议结构");
     }
@@ -657,6 +693,48 @@ pub(super) fn z_authenticity_baselines(
         .filter(|p| p.version == PROFILE_VERSION)
         .map(BaselineSummary::from)
         .collect())
+}
+
+#[tauri::command]
+pub(super) fn z_authenticity_history(state: State<'_, AppState>) -> Result<Vec<serde_json::Value>, String> {
+    match state
+        .db
+        .get_setting(HISTORY_KEY)
+        .map_err(|_| "无法读取鉴真历史。".to_string())?
+    {
+        None => Ok(Vec::new()),
+        Some(raw) => serde_json::from_str::<Vec<serde_json::Value>>(&raw)
+            .map(|mut rows| {
+                rows.truncate(MAX_HISTORY);
+                rows
+            })
+            .map_err(|_| "鉴真历史格式无效。".to_string()),
+    }
+}
+
+#[tauri::command]
+pub(super) fn z_save_authenticity_history(
+    state: State<'_, AppState>,
+    entries: Vec<serde_json::Value>,
+) -> Result<(), String> {
+    let mut trimmed = entries;
+    trimmed.truncate(MAX_HISTORY);
+    let raw = serde_json::to_string(&trimmed).map_err(|_| "无法序列化鉴真历史。".to_string())?;
+    if raw.len() > 256 * 1024 {
+        return Err("鉴真历史超出大小上限。".into());
+    }
+    state
+        .db
+        .set_setting(HISTORY_KEY, &raw)
+        .map_err(|_| "无法保存鉴真历史。".to_string())
+}
+
+#[tauri::command]
+pub(super) fn z_clear_authenticity_history(state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .db
+        .delete_setting(HISTORY_KEY)
+        .map_err(|_| "无法清空鉴真历史。".to_string())
 }
 
 #[tauri::command]

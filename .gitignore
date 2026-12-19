@@ -8,6 +8,7 @@
 /.env
 /.env.*
 /ui/mascot.jpg
+/ui/mascot-mask.png
 /ui/mascot-night.jpg
 /ui/mascot-night-mask.png
 /Assets/companion/*

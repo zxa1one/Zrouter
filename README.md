@@ -1,19 +1,26 @@
-# Zrouter v1.1.3
+# Zrouter v1.2.0
 
 **测的是你选中的 API 线路。比的是分词、协议、输出边界和可自动判分的能力。**
 
 Zrouter 是面向 Windows 与 macOS 的本地 AI API 路由器，基于 CC Switch 的 Rust 路由内核。它可以接管 Claude Code、Codex CLI、Gemini CLI，也可以在完全不接管客户端的情况下单独鉴定第三方线路宣称的模型。
 
-[v1.1.3 发布说明](https://github.com/zxa1one/Zrouter/releases/tag/v1.1.3) · [历史版本](https://github.com/zxa1one/Zrouter/releases) · [模型鉴真怎么做](#模型鉴真) · [源码与打包](#源码与打包)
+[v1.2.0 发布说明](https://github.com/zxa1one/Zrouter/releases/tag/v1.2.0) · [历史版本](https://github.com/zxa1one/Zrouter/releases) · [模型鉴真怎么做](#模型鉴真) · [源码与打包](#源码与打包)
 
 | 平台 | 安装包 |
 | --- | --- |
-| Windows 10 / 11 · x64 | [下载 Windows 安装程序](https://github.com/zxa1one/Zrouter/releases/download/v1.1.3/Zrouter-1.1.3-windows-x64-setup.exe)，使用 Microsoft Edge WebView2 |
-| macOS 12+ · Apple Silicon | [下载 macOS DMG](https://github.com/zxa1one/Zrouter/releases/download/v1.1.3/Zrouter-1.1.3-macos-arm64.dmg) |
+| Windows 10 / 11 · x64 | [下载 Windows 安装程序](https://github.com/zxa1one/Zrouter/releases/download/v1.2.0/Zrouter-1.2.0-windows-x64-setup.exe)，使用 Microsoft Edge WebView2 |
+| macOS 12+ · Apple Silicon | [下载 macOS DMG](https://github.com/zxa1one/Zrouter/releases/download/v1.2.0/Zrouter-1.2.0-macos-arm64.dmg) |
 
 Windows 安装包按当前用户安装。托盘入口位于任务栏通知区，macOS 入口位于菜单栏。
 
-[SHA-256 校验清单](https://github.com/zxa1one/Zrouter/releases/download/v1.1.3/SHA256SUMS.txt) · Windows 安装包未签名，macOS 应用使用 ad hoc 签名，未经 Apple 公证。升级前请先断开接管并退出旧版。
+[SHA-256 校验清单](https://github.com/zxa1one/Zrouter/releases/download/v1.2.0/SHA256SUMS.txt) · Windows 安装包未签名，macOS 应用使用 ad hoc 签名，未经 Apple 公证。升级前请先断开接管并退出旧版。
+
+## v1.2.0 更新
+
+- **模型鉴真 2.0 升级**。新增 Anthropic / Gemini 黑盒签名回放与篡改验证（`sig-replay-valid` / `sig-replay-tampered`），输出截断检测扩展至 Responses、Chat Completions、Messages、Gemini 四种协议；候选家族差距过小时给出接近提示；鉴真历史改为 SQLite 持久化（自动迁移旧版 `localStorage`），多轮盲测采用多数裁决 + 向量中位数 + 稳定性评级融合判定，不再因单轮「证据不足」提前中断。
+- **实时日志筛选与双线 A/B 对照**。控制中心日志区新增「仅看报错」、HTTP 状态筛选、近 7 天展开与分页，并在输入筛选词时保留焦点；请求详情弹窗支持手动并行双线 A/B 对照测试；主线路与线路列表新增 24h 成功率劣化提示徽标。
+- **菜单栏图标与快捷面板焕新**。macOS 菜单栏图标升级为 `22pt` 无留白特写线条风头像（深浅色菜单栏共用同一套：未接管黑白模板色、使用中炽橙 `#F26B1D`、告警左上角红点 `#EF4444`）；点击菜单栏图标可直接查看当前使用线路、上游模型、协议、生成速率（`tok/s`）、TTFT、域名、今日请求/费用/缓存命中率，并支持三端切换、一键切线与解除熔断。
+- **设置与稳定性修复**。新增手动「检查更新」按钮；修复关闭单线熔断保护后仍误标 `is_healthy = 0` 的问题；`z_replay` 补齐真实监听端口防自回环校验并返回耗时；零缓存时隐藏误导性的缓存节省估值；删除线路时清理遗留 `zrouter.primary.<app>` 配置；消除 macOS `WKWebView` 浅色立绘切页时的溶底白底问题；公开构建脚本新增私人素材硬门禁。
 
 ## v1.1.3 更新
 

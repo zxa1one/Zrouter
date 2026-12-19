@@ -18,8 +18,8 @@ use tauri_plugin_dialog::{
 
 const TRAY: &str = "zrouter";
 const PANEL: &str = "tray-panel";
-const PANEL_WIDTH: f64 = 352.0;
-const PANEL_HEIGHT: f64 = 378.0;
+const PANEL_WIDTH: f64 = 368.0;
+const PANEL_HEIGHT: f64 = 448.0;
 const RESTORE_QUIT: &str = "恢复原始配置后退出";
 const KEEP_RUNNING: &str = "隐藏到菜单栏继续运行";
 
@@ -132,21 +132,61 @@ fn icon(state: u8) -> tauri::Result<tauri::image::Image<'static>> {
     }
     let (w, h) = (base.width(), base.height());
     let mut rgba = base.rgba().to_vec();
-    let dot_x = w as f32 * 0.81;
-    let dot_y = h as f32 * 0.23;
-    let radius = w as f32 * 0.13;
+    let dot_x = w as f32 * 0.14;
+    let dot_y = h as f32 * 0.16;
+    let radius = w.min(h) as f32 * 0.14;
     for (index, pixel) in rgba.chunks_exact_mut(4).enumerate() {
-        pixel[..3].copy_from_slice(&[8, 141, 105]);
+        // Unified Claude orange (#F26B1D) for active/warning across light & dark menu bars.
+        pixel[..3].copy_from_slice(&[242, 107, 29]);
         if state == 2 {
             let x = (index as u32 % w) as f32 - dot_x;
             let y = (index as u32 / w) as f32 - dot_y;
-            let alpha = ((radius - x.hypot(y)) + 0.5).clamp(0.0, 1.0);
-            if alpha > 0.0 {
-                pixel.copy_from_slice(&[232, 147, 27, (alpha * 255.0) as u8]);
+            let src_a = ((radius - x.hypot(y)) + 0.5).clamp(0.0, 1.0);
+            if src_a > 0.0 {
+                // Composite red alert dot (#EF4444) over the orange line art.
+                let dst_a = pixel[3] as f32 / 255.0;
+                let out_a = src_a + dst_a * (1.0 - src_a);
+                let inv = if out_a > 0.0 { 1.0 / out_a } else { 0.0 };
+                let r = (239.0 * src_a + 242.0 * dst_a * (1.0 - src_a)) * inv;
+                let g = (68.0 * src_a + 107.0 * dst_a * (1.0 - src_a)) * inv;
+                let b = (68.0 * src_a + 29.0 * dst_a * (1.0 - src_a)) * inv;
+                pixel.copy_from_slice(&[
+                    r.round() as u8,
+                    g.round() as u8,
+                    b.round() as u8,
+                    (out_a * 255.0).round() as u8,
+                ]);
             }
         }
     }
     Ok(tauri::image::Image::new_owned(rgba, w, h))
+}
+
+#[cfg(target_os = "macos")]
+fn resize_tray_icon_on_main(tray: &tauri::tray::TrayIcon) {
+    use objc2::{msg_send, runtime::AnyObject};
+    use objc2_foundation::NSSize;
+    const TARGET_HEIGHT: f64 = 22.0;
+    let _ = tray.with_inner_tray_icon(|inner| unsafe {
+        let Some(item) = inner.ns_status_item() else {
+            return;
+        };
+        let item_ptr: *const AnyObject = objc2::rc::Retained::as_ptr(&item).cast();
+        let button: *mut AnyObject = msg_send![item_ptr, button];
+        if button.is_null() {
+            return;
+        }
+        let image: *mut AnyObject = msg_send![button, image];
+        if image.is_null() {
+            return;
+        }
+        let size: NSSize = msg_send![image, size];
+        if size.height > 0.0 && (size.height - TARGET_HEIGHT).abs() > 0.1 {
+            let width = size.width * (TARGET_HEIGHT / size.height);
+            let _: () = msg_send![image, setSize: NSSize::new(width, TARGET_HEIGHT)];
+            let _: () = msg_send![button, setImage: image];
+        }
+    });
 }
 
 pub(super) fn install(app: &AppHandle) -> tauri::Result<()> {
@@ -207,6 +247,10 @@ pub(super) fn install(app: &AppHandle) -> tauri::Result<()> {
             }
         })
         .build(app)?;
+    #[cfg(target_os = "macos")]
+    if let Some(tray) = app.tray_by_id(TRAY) {
+        resize_tray_icon_on_main(&tray);
+    }
     Ok(())
 }
 
@@ -300,10 +344,17 @@ pub(super) async fn update_status(app: &AppHandle, state: &AppState) {
         let _ = tray.set_tooltip(Some(label));
         let _ = tray.set_title((!title.is_empty()).then_some(title));
         if changed {
-            if let Ok(image) = icon(mood) {
-                let _ = tray.set_icon(Some(image));
-            }
-            let _ = tray.set_icon_as_template(mood == 0);
+            let app_main = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if let Some(tray) = app_main.tray_by_id(TRAY) {
+                    if let Ok(image) = icon(mood) {
+                        let _ = tray.set_icon(Some(image));
+                    }
+                    let _ = tray.set_icon_as_template(mood == 0);
+                    #[cfg(target_os = "macos")]
+                    resize_tray_icon_on_main(&tray);
+                }
+            });
         }
     }
 }
@@ -521,16 +572,43 @@ pub(super) fn z_main_is_visible(handle: AppHandle) -> bool {
     })
 }
 
-fn today(db: &Database) -> Result<(u64, String), String> {
+fn today(db: &Database) -> Result<(u64, String, Option<f64>), String> {
     let conn = crate::database::lock_conn!(db.conn);
+    let fresh = crate::services::sql_helpers::fresh_input_sql("p");
     conn.query_row(
-        "SELECT COUNT(*), printf('%.6f', COALESCE(SUM(CAST(total_cost_usd AS REAL)),0))
-        FROM proxy_request_logs WHERE created_at >= unixepoch(date('now','localtime'),'utc')
-        AND COALESCE(data_source,'proxy')='proxy'",
+        &format!(
+            "SELECT COUNT(*), printf('%.6f', COALESCE(SUM(CAST(total_cost_usd AS REAL)),0)),
+            COALESCE(SUM({fresh}), 0), COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_creation_tokens), 0)
+            FROM proxy_request_logs p WHERE created_at >= unixepoch(date('now','localtime'),'utc')
+            AND COALESCE(data_source,'proxy')='proxy'"
+        ),
         [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| {
+            let count: u64 = row.get(0)?;
+            let cost: String = row.get(1)?;
+            let input: u64 = row.get(2)?;
+            let cache_read: u64 = row.get(3)?;
+            let cache_creation: u64 = row.get(4)?;
+            let denom = input + cache_read + cache_creation;
+            let cache_hit = (denom > 0 && (cache_read > 0 || cache_creation > 0))
+                .then(|| (cache_read as f64 * 100.0) / denom as f64);
+            Ok((count, cost, cache_hit))
+        },
     )
     .map_err(|_| "无法读取今日用量。".into())
+}
+
+fn endpoint_host(endpoint: &str) -> String {
+    url::Url::parse(endpoint)
+        .ok()
+        .and_then(|url| {
+            let host = url.host_str()?;
+            Some(match url.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_owned(),
+            })
+        })
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -540,7 +618,7 @@ pub(super) async fn z_panel_data(
 ) -> Result<Value, String> {
     let visual = state.proxy_service.get_status().await?;
     let budget = budget::status(&state.db)?;
-    let (requests, cost) = today(&state.db)?;
+    let (requests, cost, cache_hit) = today(&state.db)?;
     let traffic = state.db.run_blocking(monitor::traffic).await?;
     let probes = cache.snapshot(&traffic).await;
     let router = state.proxy_service.provider_router().await;
@@ -551,40 +629,82 @@ pub(super) async fn z_panel_data(
             row.app_type.eq_ignore_ascii_case(app.as_str()) && control::is_attached(&app)
         });
         let profiles = state.db.get_all_providers(&app)?;
-        let latency = active
-            .map(|row| &row.provider_id)
-            .or(primary.as_ref())
-            .and_then(|id| {
-                traffic
-                    .line(&app, id)
-                    .and_then(|row| row.latency())
-                    .or_else(|| {
-                        probes
-                            .get(&monitor::line_key(app.as_str(), id))
-                            .map(|probe| probe.latency)
-                    })
-            });
+        let focus_id = active.map(|row| &row.provider_id).or(primary.as_ref());
+        let focus_traffic = focus_id.and_then(|id| traffic.line(&app, id));
+        let latency = focus_traffic.and_then(|row| row.latency()).or_else(|| {
+            focus_id.and_then(|id| {
+                probes
+                    .get(&monitor::line_key(app.as_str(), id))
+                    .map(|probe| probe.latency)
+            })
+        });
+        let ttft_ms = focus_traffic.and_then(|row| row.ttft());
+        let speed = focus_traffic.and_then(|row| row.speed());
+        let focus_meta = focus_id
+            .and_then(|id| profiles.get(id))
+            .and_then(|provider| super::Line::from_provider(&app, provider).ok());
         let circuits = if let Some(router) = &router {
             router.circuits(&app).await
         } else {
             Default::default()
         };
-        let lines = profiles.values().filter(|line|line.id != DIRECT_BACKUP).map(|row|json!({
-            "id":row.id,"name":row.name,"backup":row.in_failover_queue,"circuit":circuits.get(&row.id),
-        })).collect::<Vec<_>>();
+        let lines = profiles
+            .values()
+            .filter(|line| line.id != DIRECT_BACKUP)
+            .map(|row| {
+                let parsed = super::Line::from_provider(&app, row).ok();
+                let line_latency = traffic
+                    .line(&app, &row.id)
+                    .and_then(|entry| entry.latency())
+                    .or_else(|| {
+                        probes
+                            .get(&monitor::line_key(app.as_str(), &row.id))
+                            .map(|probe| probe.latency)
+                    });
+                json!({
+                    "id": row.id,
+                    "name": row.name,
+                    "backup": row.in_failover_queue,
+                    "circuit": circuits.get(&row.id),
+                    "model": parsed.as_ref().map(|item| item.model.as_str()).unwrap_or(""),
+                    "format": parsed.as_ref().map(|item| item.format.as_str()).unwrap_or(""),
+                    "host": parsed.as_ref().map(|item| endpoint_host(&item.endpoint)).unwrap_or_default(),
+                    "latency": line_latency,
+                })
+            })
+            .collect::<Vec<_>>();
+        let failover = active
+            .zip(primary.as_ref())
+            .is_some_and(|(cur, pref)| cur.provider_id != *pref);
         clients.push(json!({
-            "app":app.as_str(),"primary":primary,"active":active.map(|row|&row.provider_id),
-            "primaryName":primary.as_ref().and_then(|id|profiles.get(id)).map(|row|&row.name),
-            "activeName":active.map(|row|&row.provider_name),"latency":latency,
-            "attached":control::is_attached(&app) && visual.running,"lines":lines,
+            "app": app.as_str(),
+            "primary": primary,
+            "active": active.map(|row| &row.provider_id),
+            "primaryName": primary.as_ref().and_then(|id| profiles.get(id)).map(|row| &row.name),
+            "activeName": active.map(|row| &row.provider_name),
+            "activeModel": focus_meta.as_ref().map(|item| item.model.as_str()).unwrap_or(""),
+            "activeFormat": focus_meta.as_ref().map(|item| item.format.as_str()).unwrap_or(""),
+            "activeHost": focus_meta.as_ref().map(|item| endpoint_host(&item.endpoint)).unwrap_or_default(),
+            "latency": latency,
+            "ttftMs": ttft_ms,
+            "speed": speed,
+            "failover": failover,
+            "attached": control::is_attached(&app) && visual.running,
+            "lines": lines,
         }));
     }
     let warning = warn_state(&state, &visual, budget.blocked.is_some()).await;
-    Ok(
-        json!({"running":visual.running,"port":visual.port,"warning":warning,
-        "blocked":budget.blocked.is_some(),"recovery":!visual.running && recovery::pending(),
-        "requests":requests,"cost":cost,"clients":clients}),
-    )
+    Ok(json!({
+        "running": visual.running,
+        "port": visual.port,
+        "warning": warning,
+        "blocked": budget.blocked.is_some(),
+        "recovery": !visual.running && recovery::pending(),
+        "requests": requests,
+        "cost": cost,
+        "cacheHit": cache_hit,
+        "clients": clients
+    }))
 }
 #[cfg(target_os = "macos")]
 pub(super) fn set_login(enabled: bool) -> Result<(), String> {

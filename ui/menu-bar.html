@@ -12,21 +12,53 @@
 <body>
   <main class="popover" aria-label="Zrouter 菜单栏快捷控制">
     <header>
-      <div><strong>Zrouter</strong><span id="status" class="status" role="status"><i></i><span>正在读取状态</span></span></div>
+      <div class="brand">
+        <span class="mini-avatar" aria-hidden="true">
+          <img class="av-light" src="icons/zrouter-avatar.png" alt="">
+          <img class="av-dark" src="icons/zrouter-avatar-dark.png" alt="">
+        </span>
+        <div class="brand-meta">
+          <strong>Zrouter</strong>
+          <span id="status" class="status" role="status"><i></i><span>正在读取状态</span></span>
+        </div>
+      </div>
       <button class="primary" id="toggle" disabled>启用路由</button>
     </header>
+
     <p id="error" role="alert" hidden></p>
+
+    <div id="client-tabs" class="client-tabs" role="tablist" aria-label="选择客户端"></div>
+
+    <section id="active-card" class="active-card" aria-label="当前正在使用的线路">
+      <div class="active-head">
+        <div class="active-title">
+          <span class="active-label">当前使用线路</span>
+          <strong id="active-name">待配置</strong>
+        </div>
+        <span id="active-badge" class="badge">未接管</span>
+      </div>
+      <div id="active-meta" class="active-meta"></div>
+      <p id="active" class="active-sub" hidden></p>
+    </section>
+
     <dl class="overview">
       <div><dt>今日请求</dt><dd id="requests">—</dd></div>
       <div><dt>今日估算费用</dt><dd id="cost">—</dd></div>
-      <div><dt>最近延迟</dt><dd id="latency">—</dd></div>
+      <div><dt id="third-label">最近延迟</dt><dd id="latency">—</dd></div>
     </dl>
-    <section aria-labelledby="route-title">
-      <div class="route-heading"><h2 id="route-title">极速切线</h2><select id="client" aria-label="客户端"></select></div>
-      <p id="active" class="active"></p>
+
+    <section class="routes-section" aria-labelledby="route-title">
+      <div class="route-heading">
+        <h2 id="route-title">线路列表</h2>
+        <span id="route-count" class="route-count"></span>
+      </div>
       <ul id="routes" aria-label="可选线路"></ul>
     </section>
-    <footer><button id="open">打开主窗口</button><button id="quit">退出 Zrouter</button></footer>
+
+    <footer>
+      <button id="open" class="footer-btn">打开主窗口</button>
+      <button id="quit" class="footer-btn quiet">退出 Zrouter</button>
+    </footer>
   </main>
 </body>
 </html>

@@ -34,7 +34,7 @@ button, button.primary { position: relative; }
   border-radius: 6px;
 }
 :root[data-motion=full] .stage-media img {
-  transition: opacity 260ms ease, transform 280ms var(--motion-ease);
+  transition: opacity 220ms ease;
 }
 :root[data-motion=full] .queue-row:not(.queue-slot) button {
   transition: opacity 160ms ease, transform 180ms var(--motion-ease), background-color 160ms ease;

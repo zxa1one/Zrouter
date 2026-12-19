@@ -36,6 +36,7 @@ pub(super) enum Kind {
     Logprobs,
     ClaudeNative,
     GeminiNative,
+    SignatureReplay,
     Identity,
     Ability,
     Effort(&'static str),
@@ -48,10 +49,11 @@ pub(super) struct Probe {
     pub prompt: String,
     pub history: Option<(String, String)>,
     pub expected: Option<Value>,
+    pub replay_body: Option<Value>,
 }
 
 impl Probe {
-    fn new(id: &'static str, label: &'static str, kind: Kind, prompt: impl Into<String>) -> Self {
+    pub(super) fn new(id: &'static str, label: &'static str, kind: Kind, prompt: impl Into<String>) -> Self {
         Self {
             id,
             label,
@@ -59,10 +61,14 @@ impl Probe {
             prompt: prompt.into(),
             history: None,
             expected: None,
+            replay_body: None,
         }
     }
 
     pub fn stream(&self, wire: Wire) -> bool {
+        if self.kind == Kind::SignatureReplay {
+            return false;
+        }
         wire == Wire::Responses
             || matches!(
                 self.kind,
@@ -78,9 +84,75 @@ impl Probe {
                 | Kind::Logprobs
                 | Kind::ClaudeNative
                 | Kind::GeminiNative
+                | Kind::SignatureReplay
                 | Kind::Effort(_)
         )
     }
+}
+
+/// 翻转 Base64 签名解码字节中的 1 字节，用于验证上游是否真正执行密码学签名校验。
+pub(super) fn tamper_signature(raw: &str) -> Option<String> {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    use base64::Engine;
+    for engine in [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD] {
+        if let Ok(mut bytes) = engine.decode(raw) {
+            if bytes.len() >= 16 {
+                let idx = bytes.len() / 2;
+                bytes[idx] ^= 0x5A;
+                return Some(engine.encode(bytes));
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn signature_replay_probes(
+    wire: Wire,
+    model: &str,
+    captured_thinking: Option<&str>,
+    captured_sig: &str,
+    captured_gemini_call: Option<&Value>,
+) -> Option<[Probe; 2]> {
+    let tampered = tamper_signature(captured_sig)?;
+    let make_body = |sig: &str| -> Option<Value> {
+        match wire {
+            Wire::Messages => {
+                let thinking_text = captured_thinking.filter(|s| !s.is_empty()).unwrap_or("ok");
+                Some(json!({
+                    "model": model,
+                    "max_tokens": 32,
+                    "stream": false,
+                    "messages": [
+                        {"role": "user", "content": "Find the smallest integer above 300 congruent to 2 mod 7, 5 mod 11, and 6 mod 13. Work it out internally and return just the integer."},
+                        {"role": "assistant", "content": [
+                            {"type": "thinking", "thinking": thinking_text, "signature": sig},
+                            {"type": "text", "text": "338"}
+                        ]},
+                        {"role": "user", "content": "Reply with exactly OK."}
+                    ]
+                }))
+            }
+            Wire::Gemini => {
+                let call = captured_gemini_call?.clone();
+                Some(json!({
+                    "contents": [
+                        {"role": "user", "parts": [{"text": "Use the record_marker tool exactly once to record the marker 'ivory-17'."}]},
+                        {"role": "model", "parts": [{"functionCall": call, "thoughtSignature": sig}]},
+                        {"role": "user", "parts": [{"functionResponse": {"name": "record_marker", "response": {"ok": true}}}]}
+                    ],
+                    "generationConfig": {"maxOutputTokens": 32}
+                }))
+            }
+            _ => None,
+        }
+    };
+    let valid_body = make_body(captured_sig)?;
+    let tampered_body = make_body(&tampered)?;
+    let mut valid = Probe::new("sig-replay-valid", "签名回放验签（原样）", Kind::SignatureReplay, "OK");
+    valid.replay_body = Some(valid_body);
+    let mut bad = Probe::new("sig-replay-tampered", "签名回放验签（篡改 1 字节）", Kind::SignatureReplay, "OK");
+    bad.replay_body = Some(tampered_body);
+    Some([valid, bad])
 }
 
 pub(super) fn tokenizer() -> [Probe; 5] {
@@ -219,6 +291,9 @@ pub(super) fn abilities(seed: &[u8; 16]) -> [Probe; 4] {
 }
 
 pub(super) fn request_body(wire: Wire, model: &str, family: Family, probe: &Probe) -> Value {
+    if let Some(custom) = &probe.replay_body {
+        return custom.clone();
+    }
     let reasoning_model = reasoning_model(model);
     let cap = match probe.kind {
         Kind::Effort(_) | Kind::ClaudeNative => 6144,

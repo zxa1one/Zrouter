@@ -31,8 +31,10 @@ const presets = {
 };
 const scopeKey = "zrouter-workspace-client";
 let data, view = "dashboard", scope = "claude", scopeId, busy = false, refreshing = false;
-let logs = { rows: [], stats: [], trend: [] };
+let logs = { rows: [], stats: [], trend: [], quality: [] };
 let probes = {};
+let logView = { errorsOnly: false, status: 0, page: 0, showFilter: false, expanded: false };
+let updateCheckState = null;
 let reveal = null, revealTimer, routeMood;
 let sortingQueue = false, autoScroll = true, needsLine;
 let lastSample, rate = 0, renderKey, dialogSubmit;
@@ -128,7 +130,13 @@ async function refresh() {
   }
   refreshing = true;
   const requestView = view;
-  const logFilters = { days: 1 };
+  const logFilters = {
+    days: logView.expanded || logView.showFilter ? 7 : 1,
+    trend: true,
+    events: true,
+    status: logView.status || 0,
+    page: logView.page || 0,
+  };
   try {
     const ids = Object.keys(apps);
     const [desktop, lines, overviews, queues, logResult] = await Promise.all([
@@ -136,7 +144,7 @@ async function refresh() {
       Promise.all(ids.map((app) => invoke("route_lines", { app }))),
       Promise.all(ids.map((app) => invoke("route_overview", { app }))),
       Promise.all(ids.map((appType) => invoke("get_failover_queue", { appType }))),
-      requestView === "dashboard"
+      requestView === "dashboard" || requestView === "routes"
         ? invoke("z_logs", { filters: logFilters })
         : Promise.resolve(null),
     ]);
@@ -429,6 +437,8 @@ function render() {
     return;
   }
   if (settingsFocused && renderKey?.startsWith("settings")) return;
+  const dashboardFilterFocused = view === "dashboard" && $("view").contains(document.activeElement)
+    && document.activeElement?.matches("[data-log-status]");
   const recovery = data.recovery;
   const recoveryMarkup = !status?.running && recovery && view !== "authenticity" ? `<section class="card recovery-card">
     <div class="section-head"><h2>检测到上次接管残留</h2></div>
@@ -442,7 +452,7 @@ function render() {
   $("view").toggleAttribute("data-recovery", recoveryShown);
   const output = recoveryMarkup + { dashboard, clients: clientsView, routes: routesView, authenticity: authenticity.layout, settings: settingsView }[view]();
   const key = `${view}:${output}`;
-  if (renderKey !== key) {
+  if (!dashboardFilterFocused && renderKey !== key) {
     renderKey = key;
     const terminal = $("view").querySelector(".terminal");
     const previous = terminal?.scrollTop || 0;
@@ -509,6 +519,20 @@ function resetCircuit(line) {
   return circuitBadge(line)
     ? action("立即解除熔断", "reset-breaker", line.id, { className: "quiet-action breaker-reset", disabled: busy })
     : "";
+}
+
+function lineQualityWarning(app, id) {
+  const rows = (logs.quality || []).filter((r) => r.app === app && r.id === id);
+  if (!rows.length) return "";
+  const n = rows.reduce((s, r) => s + r.count, 0);
+  const ok = rows.reduce((s, r) => s + r.ok, 0);
+  const totalMs = rows.reduce((s, r) => s + r.ms * r.count, 0);
+  const last = rows.find((r) => r.hour === 0);
+  const prevCount = last ? n - last.count : n;
+  const slower = prevCount >= 3 && last && last.count >= 3 && last.ms > 2 * (totalMs - last.ms * last.count) / prevCount;
+  if (n >= 3 && (100 * ok / n) < 90) return pill(`24h 成功率 ${(100 * ok / n).toFixed(0)}%`, "warn");
+  if (slower) return pill("近 1h 耗时翻倍", "warn");
+  return "";
 }
 
 function balanceBadge(line) {
@@ -584,7 +608,7 @@ function queueRow(line, index, queue, expanded = false, sortable = expanded) {
   return `<div class="queue-row ${isActive ? "in-use" : ""}">
     <span class="queue-rank">${ranked ? index + 1 : "—"}</span>
     <div class="queue-info">
-      <div class="queue-title"><strong class="truncate" title="${attr(line.name)}">${html(line.name)}</strong>${circuitBadge(line) || pill(state, mood)}${balanceBadge(line)}</div>
+      <div class="queue-title"><strong class="truncate" title="${attr(line.name)}">${html(line.name)}</strong>${circuitBadge(line) || pill(state, mood)}${lineQualityWarning(scope, line.id)}${balanceBadge(line)}</div>
       <div class="queue-summary">
         <small class="truncate" title="${attr(line.model)}">${html([ranked && `优先级 ${index + 1}`, formats[line.format], line.model, expanded && line.models?.length > 1 && `${line.models.length} 个模型`, expanded && line.endpoint].filter(Boolean).join(" · "))}</small>
         ${probeLabel(line)}
@@ -611,6 +635,7 @@ function primaryPanel(line, status) {
       ${sectionTitle("当前主线路", "routes")}
       <div class="cluster line-badges">
         ${probeLabel(line)}
+        ${lineQualityWarning(scope, line?.id)}
         ${balanceBadge(line)}
         <span class="line-tag truncate ${line ? "" : "unset"}" title="${attr(line?.name)}">${line ? html(line.name) : "未配置主线路"}</span>
       </div>
@@ -721,9 +746,18 @@ function dashboard() {
         <div class="cluster">
           ${today.cost > 0 ? `<span class="pill">今日 ${html(usdLabel(today.cost))}</span>` : ""}
           <span class="pill good dashboard-cache"><i></i>今日缓存命中 ${html(cacheHit(today))}</span>
+          ${action(logView.errorsOnly ? "仅看报错 ✓" : "仅看报错", "log-errors-only", "", { className: logView.errorsOnly ? "accent quiet-action" : "quiet-action" })}
+          ${action("筛选", "log-filter-toggle", "", { className: logView.showFilter ? "accent quiet-action" : "quiet-action" })}
           ${action("导出 CSV", "export", "", { className: "quiet-action", icon: "download", disabled: busy })}
         </div>
       </div>
+      ${logView.showFilter ? `<div class="cluster log-filter-strip">
+        <input type="number" min="100" max="599" data-log-status placeholder="HTTP 状态码" aria-label="按 HTTP 状态码筛选" value="${logView.status || ""}">
+        ${action(logView.expanded ? "收起历史" : "显示近 7 天", "log-expand", "", { className: "quiet-action" })}
+        <small class="muted">第 ${logView.page + 1} 页</small>
+        ${action("上一页", "log-prev", "", { className: "quiet-action", disabled: logView.page === 0 })}
+        ${action("下一页", "log-next", "", { className: "quiet-action", disabled: logs.rows.length < 60 })}
+      </div>` : ""}
       <div class="terminal-shell">
         <div class="terminal-head">
           <span class="live-title"><i></i><small>Live Log</small></span>
@@ -799,13 +833,18 @@ function logRows(rows) {
 
 function updateLiveLog(status, address) {
   const terminal = $("view").querySelector(".live-rows");
-  const rows = logs.rows.slice(0, 20).reverse();
+  if (!terminal) return;
+  let source = logs.rows;
+  if (logView.errorsOnly) source = source.filter((row) => row.status >= 400 || row.status === 0);
+  const rows = source.slice(0, logView.expanded || logView.showFilter ? 60 : 20).reverse();
   const start = listeningSince || readyAt;
   const output = rows.length ? logRows(rows) : `<div class="log-line log-startup">
     <span class="log-time">[${html(timeLabel(start))}]</span>
-    <span class="log-message"><span class="log-client">Zrouter Core</span> ${status.running
-      ? `已监听 <span class="log-address">${html(address)}</span>，等待路由请求…`
-      : `已就绪，等待启用路由 <span class="log-address">${html(address)}</span>`}</span>
+    <span class="log-message"><span class="log-client">Zrouter Core</span> ${logView.errorsOnly || logView.status
+      ? "当前筛选条件下没有匹配的日志。"
+      : status.running
+        ? `已监听 <span class="log-address">${html(address)}</span>，等待路由请求…`
+        : `已就绪，等待启用路由 <span class="log-address">${html(address)}</span>`}</span>
     </div>`;
   if (output === lastLiveOutput && terminal.childElementCount) return;
   const updated = lastLiveOutput && lastLiveOutput !== output;
@@ -832,7 +871,17 @@ async function showPacket(id){
     <div class="fields"><label>重放到另一条线路<select id="packet-target"><option value="">请选择线路</option>${routes.map(l=>`<option value="${attr(l.id)}">${html(l.name)}</option>`).join("")}</select></label>
     <label>指定模型<input id="packet-model" list="packet-list" placeholder="输入或选择模型"><datalist id="packet-list"></datalist></label></div>
     <small>重放将向指定上游发送上方原始请求中的内容，可能包含私人代码并产生费用，请先核对。</small>
-    <button class="primary" type="button" disabled id="packet-send">确认重放一次</button><pre aria-live="polite" id="packet-result"></pre>`,null,"完成","packet");
+    <button class="primary" type="button" disabled id="packet-send">确认重放一次</button><pre aria-live="polite" id="packet-result"></pre>
+    <details class="ab-compare"><summary>双线 A/B 对照（手动并行重放）</summary>
+      <div class="fields">
+        <label>线路 A<select id="ab-target-a"><option value="">请选择线路</option>${(data.lines[row.app]||[]).map(l=>`<option value="${attr(l.id)}">${html(l.name)}</option>`).join("")}</select></label>
+        <label>模型 A<input id="ab-model-a" placeholder="输入模型 ID" value="${attr(row.requestModel || row.model || "")}"></label>
+        <label>线路 B<select id="ab-target-b"><option value="">请选择线路</option>${(data.lines[row.app]||[]).map(l=>`<option value="${attr(l.id)}">${html(l.name)}</option>`).join("")}</select></label>
+        <label>模型 B<input id="ab-model-b" placeholder="输入模型 ID" value="${attr(row.requestModel || row.model || "")}"></label>
+      </div>
+      <button type="button" class="accent" id="ab-send" disabled>并行对照一次</button>
+      <div class="ab-results" id="ab-results" aria-live="polite"></div>
+    </details>`,null,"完成","packet");
   const target=$("packet-target"),model=$("packet-model"),send=$("packet-send"),result=$("packet-result");
   const valid=()=>send.disabled=!target.value||!model.value.trim();
   target.onchange=()=>{
@@ -854,9 +903,30 @@ async function showPacket(id){
     result.textContent="正在重放…";
     try{
       const reply=await invoke("z_replay",{...args,target:target.value,model:model.value.trim()});
-      result.textContent=`HTTP ${reply.status}${reply.truncated?" · 已截断":""}\n${pretty(reply.text)}`;
+      result.textContent=`HTTP ${reply.status}${reply.elapsedMs!=null?" · "+reply.elapsedMs+" ms":""}${reply.truncated?" · 已截断":""}\n${pretty(reply.text)}`;
     }catch(e){result.textContent=String(e)}
     finally{target.disabled=model.disabled=false;valid()}
+  };
+  const allLines=data.lines[row.app]||[];
+  const abA=$("ab-target-a"),abMA=$("ab-model-a"),abB=$("ab-target-b"),abMB=$("ab-model-b"),abSend=$("ab-send"),abOut=$("ab-results");
+  const abValid=()=>abSend.disabled=!abA.value||!abMA.value.trim()||!abB.value||!abMB.value.trim();
+  [abA,abB].forEach(el=>el.onchange=abValid);
+  [abMA,abMB].forEach(el=>el.oninput=abValid);
+  abSend.onclick=async()=>{
+    abSend.disabled=true;
+    abOut.innerHTML='<small class="muted">正在并行对照…</small>';
+    const runOne=async(tid,m)=>{
+      try{
+        const r=await invoke("z_replay",{...args,target:tid,model:m.trim()});
+        return {ok:true,name:allLines.find(l=>l.id===tid)?.name||tid,model:m.trim(),...r};
+      }catch(e){return {ok:false,name:allLines.find(l=>l.id===tid)?.name||tid,model:m.trim(),error:String(e)}}
+    };
+    const [a,b]=await Promise.all([runOne(abA.value,abMA.value),runOne(abB.value,abMB.value)]);
+    const card=(x,tag)=>x.ok
+      ? `<div class="ab-col"><strong>${tag} · ${html(x.name)}</strong><small>${html(x.model)} · HTTP ${x.status}${x.elapsedMs!=null?" · "+x.elapsedMs+" ms":""}${x.truncated?" · 已截断":""}</small><pre>${html(pretty(x.text))}</pre></div>`
+      : `<div class="ab-col"><strong>${tag} · ${html(x.name)}</strong><small class="bad">${html(x.error)}</small></div>`;
+    abOut.innerHTML=card(a,"A")+card(b,"B");
+    abValid();
   };
 }
 
@@ -902,6 +972,12 @@ function settingsView() {
       ${Object.entries({off:"关闭",line:"显示当前线路简名",cost:"显示今日估算费用"}).map(([value,text]) => `<option value="${value}" ${selected(value,prefs.trayStatus || "off")}>${text}</option>`).join("")}
     </select></label>
     <label class="switch toggle"><input name="login" type="checkbox" role="switch" ${checked(prefs.login)}>登录时打开 Zrouter</label>
+    <div class="full safety-readout">
+      <span>当前版本 <b>v${html(data.version)}</b></span>
+      ${updateCheckState ? `<small>${html(updateCheckState.text)}</small>` : '<small class="muted">从 GitHub Releases 检查新版本</small>'}
+      ${updateCheckState?.url ? `<a href="${attr(updateCheckState.url)}" target="_blank" rel="noopener">前往下载页</a>` : ""}
+      ${action("检查更新", "check-update", "", { disabled: busy })}
+    </div>
     <div class="actions full"><button class="primary" type="submit" ${disabled(busy)}>保存设置</button></div>
   </form>
   <section class="card">
@@ -1317,6 +1393,11 @@ $("view").addEventListener("change", (event) => {
     change(() => invoke("z_split", { app, rules: { rules: data.splitRules?.[app]?.rules || {}, enabled: input.checked } }));
   }
   if ("failover" in input.dataset) change(() => invoke("z_toggle_failover", { app: scope, enabled: input.checked }));
+  if (input.dataset.logStatus !== undefined) {
+    logView.status = Number(input.value) || 0;
+    logView.page = 0;
+    refresh().catch(notice);
+  }
 });
 
 $("view").addEventListener("click", (event) => {
@@ -1423,6 +1504,43 @@ $("view").addEventListener("click", (event) => {
       break;
     case "clear":
       confirmDialog("清空日志", "将清空路由日志和用量统计。当天已核算的限额费用会继续累计。", "清空", () => invoke("z_clear_logs")); break;
+    case "log-errors-only":
+      logView.errorsOnly = !logView.errorsOnly;
+      render();
+      break;
+    case "log-filter-toggle":
+      logView.showFilter = !logView.showFilter;
+      render();
+      refresh().catch(notice);
+      break;
+    case "log-expand":
+      logView.expanded = !logView.expanded;
+      logView.page = 0;
+      refresh().catch(notice);
+      break;
+    case "log-prev":
+      logView.page = Math.max(0, logView.page - 1);
+      refresh().catch(notice);
+      break;
+    case "log-next":
+      logView.page += 1;
+      refresh().catch(notice);
+      break;
+    case "check-update":
+      updateCheckState = { text: "正在检查更新…" };
+      render();
+      invoke("z_check_update")
+        .then((res) => {
+          updateCheckState = res.hasUpdate
+            ? { text: `发现新版本 v${res.latest}`, url: res.url }
+            : { text: `已是最新版本（v${res.current}）` };
+          render();
+        })
+        .catch((err) => {
+          updateCheckState = { text: String(err) };
+          render();
+        });
+      break;
   }
 });
 

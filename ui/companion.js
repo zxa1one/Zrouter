@@ -19,6 +19,10 @@ function createCompanionStage(invoke, notice) {
   let artworkReady = false;
   let mainVisible = true, checkingVisibility = false;
 
+  const lightMaskProbe = new Image();
+  lightMaskProbe.onload = () => { stage.dataset.lightMask = "true"; };
+  lightMaskProbe.src = "mascot-mask.png";
+
   function playback() {
     if (!media.video || videoFailed) return;
     if (!mainVisible || document.hidden) video.pause();

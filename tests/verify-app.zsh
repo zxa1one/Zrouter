@@ -19,6 +19,14 @@ done
 test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = com.zrouter.desktop
 test -f "$target/Contents/Resources/mascot/README.txt"
 test -f "$target/Contents/Resources/companion/README.txt"
+if [[ "${ZROUTER_ALLOW_PERSONAL_ASSETS:-0}" != "1" ]]; then
+    extra_media="$(find "$target/Contents/Resources/mascot" "$target/Contents/Resources/companion" -type f ! -name 'README.txt' ! -name '.gitkeep')"
+    if [[ -n "$extra_media" ]]; then
+        print -u2 "公开安装包禁止包含私人立绘/伴随素材："
+        print -u2 "$extra_media"
+        exit 1
+    fi
+fi
 
 zrouter_fixture_home="$(mktemp -d "${TMPDIR:-/tmp}/zrouter-launch.XXXXXX")"
 python3 - "$zrouter_fixture_home" <<'PY'

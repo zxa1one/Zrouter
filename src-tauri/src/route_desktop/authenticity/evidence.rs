@@ -280,7 +280,7 @@ fn foreign_shape(reply: &Observation) -> bool {
         .is_some_and(|style| style != ErrorShape::Unspecified && style != expected)
 }
 
-pub(super) fn ignores_responses_cap(boundaries: &[(u64, Option<Observation>)]) -> bool {
+pub(super) fn ignores_output_cap(boundaries: &[(u64, Option<Observation>)]) -> bool {
     let [(low, Some(first)), (high, Some(second))] = boundaries else {
         return false;
     };
@@ -289,12 +289,16 @@ pub(super) fn ignores_responses_cap(boundaries: &[(u64, Option<Observation>)]) -
         usage.output
             .and_then(|total| total.checked_sub(usage.reasoning.unwrap_or(0)))
             .filter(|count| {
-                reply.exchange.wire == Wire::Responses
-                    && reply.ok()
+                let normal_end = match reply.exchange.wire {
+                    Wire::Responses => reply.responses_completed && reply.finish.is_none(),
+                    Wire::Chat => matches!(reply.finish.as_deref(), Some("stop") | None),
+                    Wire::Messages => matches!(reply.finish.as_deref(), Some("end_turn" | "stop_sequence") | None),
+                    Wire::Gemini => matches!(reply.finish.as_deref(), Some("STOP") | None),
+                };
+                reply.ok()
                     && reply.matching_wire()
-                    && reply.responses_completed
+                    && normal_end
                     && !reply.limited
-                    && reply.finish.is_none()
                     && reply.text.trim() == BOUNDARY_TEXT
                     && *count >= cap + cap / 4
             })
@@ -302,6 +306,95 @@ pub(super) fn ignores_responses_cap(boundaries: &[(u64, Option<Observation>)]) -
     full_output(first, *low)
         .zip(full_output(second, *high))
         .is_some_and(|(a, b)| a.abs_diff(b) <= (a.min(b) / 10).max(2))
+}
+
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+
+    #[test]
+    fn tamper_signature_flips_one_byte() {
+        let original = STANDARD.encode(b"authentic-signature-bytes-012345");
+        let tampered = super::super::probes::tamper_signature(&original).unwrap();
+        assert_ne!(original, tampered);
+        let a = STANDARD.decode(&original).unwrap();
+        let b = STANDARD.decode(&tampered).unwrap();
+        assert_eq!(a.len(), b.len());
+        assert_eq!(a.iter().zip(&b).filter(|(x, y)| x != y).count(), 1);
+    }
+
+    #[test]
+    fn signature_replay_feature_distinguishes_verified_and_forged() {
+        let make = |status: u16| {
+            let probe = Probe::new("sig-replay-valid", "test", super::super::probes::Kind::SignatureReplay, "OK");
+            let mut obs = Observation::for_test(Wire::Messages, &probe, status);
+            obs.exchange.status = Some(status);
+            obs
+        };
+        let v_ok = make(200);
+        let t_rej = make(400);
+        let t_ok = make(200);
+        let (f_ok, failed_ok) = signature_replay_feature(Some(&v_ok), Some(&t_rej)).unwrap();
+        assert_eq!(f_ok.mark, Mark::Present);
+        assert!(!failed_ok);
+        let (f_bad, failed_bad) = signature_replay_feature(Some(&v_ok), Some(&t_ok)).unwrap();
+        assert_eq!(f_bad.mark, Mark::Mismatch);
+        assert!(failed_bad);
+        let (f_unk, failed_unk) = signature_replay_feature(Some(&make(404)), Some(&make(404))).unwrap();
+        assert_eq!(f_unk.mark, Mark::Unknown);
+        assert!(!failed_unk);
+    }
+
+    #[test]
+    fn ignores_output_cap_works_on_chat_protocol() {
+        let make = |cap: u64| {
+            let probe = Probe::new("boundary", "test", super::super::probes::Kind::Boundary(cap), "x");
+            let mut obs = Observation::for_test(Wire::Chat, &probe, 200);
+            obs.exchange.response_wire = Some(Wire::Chat);
+            obs.finish = Some("stop".into());
+            obs.text = BOUNDARY_TEXT.into();
+            obs.exchange.usage.output = Some(60);
+            (cap, Some(obs))
+        };
+        assert!(ignores_output_cap(&[make(12), make(24)]));
+    }
+}
+
+pub(super) fn signature_replay_feature(
+    valid: Option<&Observation>,
+    tampered: Option<&Observation>,
+) -> Option<(Feature, bool)> {
+    let (Some(v), Some(t)) = (valid, tampered) else {
+        return None;
+    };
+    let v_ok = v.ok();
+    let t_status = t.exchange.status;
+    let (mark, detail, failed) = if v_ok && matches!(t_status, Some(400 | 422)) {
+        (
+            Mark::Present,
+            "回放验签通过：原样签名被接受，篡改 1 字节后被上游拒绝".to_string(),
+            false,
+        )
+    } else if v_ok && t.ok() {
+        (
+            Mark::Mismatch,
+            "篡改 1 字节的签名仍返回 2xx，疑似伪造签名或网关忽略签发校验".to_string(),
+            true,
+        )
+    } else {
+        (
+            Mark::Unknown,
+            format!(
+                "回放验签未确认（原样 {}，篡改 {}）",
+                v.exchange.status.map_or("未响应".into(), |c| format!("HTTP {c}")),
+                t_status.map_or("未响应".into(), |c| format!("HTTP {c}"))
+            ),
+            false,
+        )
+    };
+    Some((Feature::new("signature-replay", "思考签名回放验签", mark, detail), failed))
 }
 
 pub(super) fn boundary(cap: u64, reply: Option<&Observation>, ignored: bool, redact: &Redactor) -> Feature {

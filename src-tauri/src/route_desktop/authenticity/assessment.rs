@@ -491,6 +491,14 @@ pub(super) struct RunEvidence<'a> {
     pub suspect_gateway: bool,
 }
 
+pub(super) fn close_candidates(
+    vector: Option<[i64; 4]>,
+    baseline: Option<&Fingerprint>,
+) -> bool {
+    let ranked = rank(vector, baseline);
+    matches!(ranked.as_slice(), [first, second, ..] if first.distance <= 0.08 && second.distance - first.distance < 0.06)
+}
+
 pub(super) fn conclude(
     declared: &str,
     protocol: &Protocol,

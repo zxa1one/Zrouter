@@ -303,7 +303,8 @@ const server = http.createServer(async (req,res) => {
             assert.equal(await main.evalJS('document.querySelectorAll(".history-list>div").length'),3);
             assert.equal(await main.evalJS('window.test.calls.find(([name]) => name === "z_run_authenticity")[1].options.cooldownMs'),1500);
             assert.equal(await main.evalJS('document.querySelector(".auth-verdict").dataset.mood'),"warn");
-            assert(await main.evalJS('document.querySelector(".auth-verdict").textContent.includes("上游忽略 max_output_tokens")'));
+            assert(await main.evalJS('document.querySelector(".auth-verdict").textContent.includes("上游忽略输出上限参数")'));
+            assert(await main.evalJS('document.querySelector(".auth-history").textContent.includes("本批融合")'));
             assert(await main.evalJS('document.querySelector(".auth-evidence-card .auth-gateway-notice").textContent.includes("18432 tokens · 98.9%")'));
             const review = await main.evalJS(`(() => {
               const bar = document.querySelector('.auth-models');
@@ -381,6 +382,12 @@ const server = http.createServer(async (req,res) => {
     assert(await main.evalJS('test.calls.some(([n,a])=>n==="z_replay" && a.target==="second" && a.model==="my-model")'));
     await main.evalJS('document.querySelector("#submit-dialog").click()');
     await wait(300);
+    await main.evalJS('document.querySelector("[data-action=log-filter-toggle]").click()');
+    await until(()=>main.evalJS('Boolean(document.querySelector("[data-log-status]"))'));
+    await main.evalJS('document.querySelector("[data-action=log-errors-only]").click()');
+    await until(()=>main.evalJS('document.querySelector("[data-action=log-errors-only]").textContent.includes("✓")'));
+    await main.evalJS('document.querySelector("[data-action=log-errors-only]").click(); document.querySelector("[data-action=log-filter-toggle]").click()');
+    await wait(120);
     assert(await main.evalJS('document.querySelector(".line-tag").title.includes("Enterprise")'));
     await main.send("Emulation.setDeviceMetricsOverride",{width:880,height:650,deviceScaleFactor:1,mobile:false});
     await wait(350);
@@ -393,6 +400,7 @@ const server = http.createServer(async (req,res) => {
     await screen(main,"dark-compact");
     await navigate("settings");
     assert(await main.evalJS('document.querySelector("[name=singleLineBreaker]").checked'));
+    assert(await main.evalJS('Boolean(document.querySelector("[data-action=check-update]"))'));
     await main.evalJS('document.querySelector("[name=singleLineBreaker]").click();document.querySelector("#settings-form").requestSubmit()');
     await until(()=>main.evalJS('test.calls.some(([n,a])=>n==="z_settings" && a.values.singleLineBreaker===false)'));
     await main.evalJS('document.querySelector("#appearance-reduced").click()');

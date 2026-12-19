@@ -40,6 +40,7 @@ pub mod thinking_budget_rectifier;
 pub mod thinking_optimizer;
 pub mod thinking_rectifier;
 pub(crate) mod tool_media;
+pub mod traffic_optimizer;
 pub(crate) mod types;
 pub(crate) mod upstream_guard;
 pub(crate) mod upstream_pool;

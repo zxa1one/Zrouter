@@ -34,7 +34,7 @@ function fixture() {
     calls.push([name,args]);
     switch (name) {
       case "z_desktop": return {
-        version:"1.1.3", clients, preferences:{ selected:{ claude:true }, retries:3, circuitFailures:3, circuitCooldown:180, probeInterval:30, failoverStatuses:[503,429], tray:true },
+        version:"3.0.0", clients, preferences:{ selected:{ claude:true }, retries:3, circuitFailures:3, circuitCooldown:180, probeInterval:30, failoverStatuses:[503,429], tray:true },
         probes: request ? {} : {"claude/main":{outcome:"failed", status:403, requestUrl:lines[0].endpoint + "/chat/completions", error:"Fixture: stream required"}},
         traffic: request ? {latest:metrics, lines:{"claude/main":{metrics, lastSuccessAt:new Date().toISOString()}}} : {lines:{}},
       };
@@ -70,6 +70,87 @@ function fixture() {
       case "z_panel_data": return {running:true, port:15722, requests:8, cost:1.23, clients:[{
         app:"claude", attached:true, primary:"main", primaryName:lines[0].name, lines, latency:145,
       }]};
+      case "z_traffic_stats": return {
+        days: args?.range === "7d" ? 7 : (args?.range === "24h" ? 24 : 1),
+        range: args?.range || "today",
+        appFilter: args?.app || "",
+        summary: {
+          requests: 8, succeededRequests: 7, failedRequests: 1, cancelledRequests: 0,
+          legacyRowsWithoutAttempts: 0, estimatedRows: 0,
+          rawUploadBytes: 484442112, successRawUploadBytes: 424148992,
+          optimizedUploadBytes: 38200000, wirePrimaryUploadBytes: 18400000,
+          filesUploadBytes: 0, retryExtraBytes: 620000, retryCount: 1,
+          wireUploadBytes: 19020000, successUploadBytes: 18400000, failedUploadBytes: 620000,
+          wireDownloadBytes: 512000, wireTotalBytes: 19532000,
+          estimatedTcpTlsTotalBytes: 20313280,
+          netSavedBytes: 405748992, savedBytes: 405748992,
+          savedRatio: 95.7, savedRatioDisplay: "95.7%",
+          imageCount: 112, duplicateImageCount: 98, duplicateImageRatio: 87.5,
+          rawImageBytes: 482344960, duplicateImageBytes: 422051840, optimizedImageBytes: 12000000,
+          imageShareRatio: 99.6, incrementalRequests: 7, filesApiRequests: 0, cacheHits: 98,
+        },
+        topSpender: {
+          session: { key: "s:demo01", label: "s:demo01", wireUploadBytes: 19020000, wireTotalBytes: 19532000 },
+          provider: { key: lines[0].name, label: lines[0].name, wireUploadBytes: 19020000, wireTotalBytes: 19532000 },
+          model: { key: "gpt-5.3-codex", label: "gpt-5.3-codex", wireUploadBytes: 19020000, wireTotalBytes: 19532000 },
+          app: { key: "codex", label: "codex", wireUploadBytes: 19020000, wireTotalBytes: 19532000 },
+        },
+        currentProvider: {
+          app: "codex", providerId: "main", providerName: lines[0].name,
+          protocol: "openai_responses", endpointOrigin: "https://fixture.invalid",
+          basePath: "/v1", authEndpointScope: "main|https://fixture.invalid|/v1|acct01",
+          filesAuthorizedForCurrentScope: false,
+          effectivePolicy: {
+            mode: "smart", incrementalContext: true, filesApiUpload: false,
+            imageOptimization: true, allowResize: false, maxImageEdge: 0,
+            allowLossy: false, bodyCompression: "auto", largeRequestRetryGuard: true,
+          },
+          capabilities: [],
+        },
+        lastFallback: {
+          providerName: lines[0].name, model: "gpt-5.3-codex",
+          time: Math.floor(Date.now() / 1000) - 30,
+          firstError: "HTTP 502: bad gateway",
+          lastFallbackReason: "HTTP 502: bad gateway",
+          finalStatus: 200, finalOutcome: "succeeded", attemptCount: 2,
+        },
+        today: { wireUploadBytes: 19020000, wireDownloadBytes: 512000, wireTotalBytes: 19532000, netSavedBytes: 405748992, savedBytes: 405748992 },
+        rankings: {
+          session: [{ key: "s:demo01", label: "s:demo01", requests: 8, rawUploadBytes: 484442112, wireUploadBytes: 19020000, wireDownloadBytes: 512000, wireTotalBytes: 19532000, netSavedBytes: 405748992, savedBytes: 405748992, rawImageBytes: 482344960, retryExtraBytes: 620000, failedUploadBytes: 620000 }],
+          provider: [{ key: lines[0].name, label: lines[0].name, requests: 8, rawUploadBytes: 484442112, wireUploadBytes: 19020000, wireDownloadBytes: 512000, wireTotalBytes: 19532000, netSavedBytes: 405748992, savedBytes: 405748992, rawImageBytes: 482344960, retryExtraBytes: 620000, failedUploadBytes: 620000 }],
+          model: [{ key: "gpt-5.3-codex", label: "gpt-5.3-codex", requests: 8, rawUploadBytes: 484442112, wireUploadBytes: 19020000, wireDownloadBytes: 512000, wireTotalBytes: 19532000, netSavedBytes: 405748992, savedBytes: 405748992, rawImageBytes: 482344960, retryExtraBytes: 620000, failedUploadBytes: 620000 }],
+          app: [{ key: "codex", label: "codex", requests: 8, rawUploadBytes: 484442112, wireUploadBytes: 19020000, wireDownloadBytes: 512000, wireTotalBytes: 19532000, netSavedBytes: 405748992, savedBytes: 405748992, rawImageBytes: 482344960, retryExtraBytes: 620000, failedUploadBytes: 620000 }],
+        },
+        trend24h: Array.from({ length: 24 }, (_, i) => ({ bucket: String(i).padStart(2, "0") + ":00", label: String(i).padStart(2, "0") + ":00", requests: i === 23 ? 8 : 0, rawUploadBytes: i === 23 ? 484442112 : 0, wireUploadBytes: i === 23 ? 19020000 : 0, wireDownloadBytes: i === 23 ? 512000 : 0, netSavedBytes: i === 23 ? 405748992 : 0, savedBytes: i === 23 ? 405748992 : 0 })),
+        trend7d: Array.from({ length: 7 }, (_, i) => ({ bucket: `12-1${i + 3}`, label: `12-1${i + 3}`, requests: i === 6 ? 8 : 0, rawUploadBytes: i === 6 ? 484442112 : 0, wireUploadBytes: i === 6 ? 19020000 : 0, wireDownloadBytes: i === 6 ? 512000 : 0, netSavedBytes: i === 6 ? 405748992 : 0, savedBytes: i === 6 ? 405748992 : 0 })),
+        recent: [{ time: Math.floor(Date.now() / 1000) - 8, app: "codex", providerName: lines[0].name, model: "gpt-5.3-codex", sessionId: "s:demo01", protocol: "openai_responses", status: 200, outcome: "succeeded", rawRequestBytes: 60293120, optimizedRequestBytes: 2450, wireRequestBytes: 1280, filesUploadBytes: 0, retryExtraBytes: 0, totalUploadBytes: 1280, retryCount: 0, responseBytes: 4200, imageCount: 14, duplicateImageCount: 14, rawImageBytes: 60200000, optimizedImageBytes: 0, optimizationMode: "smart", incrementalUsed: true, filesApiUsed: false, wireEncoding: "zstd", cacheHits: 14, netSavedBytes: 60291840, savedBytes: 60291840, latencyMs: 320, firstTokenMs: 110 }],
+        cache: { imageEntries: 14, imageMemoryBytes: 16200000, imageLookups: 112, imageHits: 98, activeSessions: 1, cachedFiles: 0, incrementalHits: 7, filesApiHits: 0 },
+        config: { mode: "smart", incrementalContext: true, filesApiUpload: false, remoteFilesUploadAuthorized: false, authorizedFileScopes: [], imageOptimization: true, allowResize: false, allowLossyCompression: false, jpegQuality: 85, maxImageEdge: 0, bodyCompression: "auto", largeRequestRetryGuard: true, maxRetryBudgetMb: 0, alerts: { enabled: true, singleRequestMb: 20, sessionMb: 500, hourlyMb: 1024, dailyMb: 5120 } },
+        capabilities: [{ scopeKey: "main|https://fixture.invalid|/v1|acct01|openai_responses|gpt-5.3-codex", capability: "incremental_context", effectiveAllowed: false, manualOverride: null, autoState: { state: "cooldown", reason: "HTTP 502: bad gateway", statusCode: 502 }, cooldownRemainingSecs: 240 }],
+        remoteFilesRetentionNotice: "远端文件上传默认关闭且需按当前账号单独授权。",
+        dataSaverQualityNotice: "省流模式会将超出 1568px 的图片等比缩放并启用高清 JPEG 有损压缩。",
+        alerts: [],
+      };
+      case "z_traffic_config": return args?.config || { mode: "smart", incrementalContext: true, filesApiUpload: false, remoteFilesUploadAuthorized: false, imageOptimization: true, allowResize: false, allowLossyCompression: false, jpegQuality: 85, maxImageEdge: 0, bodyCompression: "auto", largeRequestRetryGuard: true, maxRetryBudgetMb: 0, alerts: { enabled: true, singleRequestMb: 20, sessionMb: 500, hourlyMb: 1024, dailyMb: 5120 } };
+      case "z_clear_traffic_cache": return { cache: { imageEntries: 0, imageMemoryBytes: 0, imageLookups: 0, imageHits: 0, activeSessions: 0, cachedFiles: 0, incrementalHits: 0, filesApiHits: 0 }, notice: "仅清理了本地图片缓存，手动禁用项保留。" };
+      case "z_reset_all_auto_capabilities": return { clearedAutoRecords: 1, items: [], manualOverridesPreserved: true, notice: "已重置自动兼容性记录，保留手动策略。" };
+      case "z_authorize_files_scope": return { mode: "smart", filesApiUpload: Boolean(args?.authorize), remoteFilesUploadAuthorized: Boolean(args?.authorize), authorizedFileScopes: args?.authorize ? [args.scope] : [] };
+      case "z_set_traffic_capability_override":
+      case "z_reset_traffic_capability": return { items: [] };
+      case "z_preview_image_optimization": return {
+        mode: args?.mode || "smart", imageKind: "screenshot_or_code", originalMime: "image/png",
+        outputMime: args?.mode === "data_saver" ? "image/jpeg" : "image/png",
+        originalBytes: 2400000, optimizedBytes: args?.mode === "data_saver" ? 320000 : 1480000,
+        savedBytes: args?.mode === "data_saver" ? 2080000 : 920000,
+        savedPct: args?.mode === "data_saver" ? 86.7 : 38.3,
+        originalWidth: 1920, originalHeight: 1200,
+        outWidth: args?.mode === "data_saver" ? 1568 : 1920, outHeight: args?.mode === "data_saver" ? 980 : 1200,
+        wasOptimized: true, skipReason: "", alphaPreserved: true, exifOrientation: null, colorProfilePreserved: true,
+        originalDataUrl: "", optimizedDataUrl: "",
+        qualityNotice: args?.mode === "data_saver" ? "省流模式有损压缩对比。" : "智能模式保留原始分辨率与像素。",
+      };
+      case "z_export_traffic_diagnostics": return { schema: "zrouter-traffic-diagnostics-v3", sanitized: true };
+      case "z_clear_traffic_logs": return null;
       default: return null;
     }
   }
@@ -193,7 +274,7 @@ const server = http.createServer(async (req,res) => {
       await until(()=>main.evalJS(`zrouterAppearance.preferences().theme === "${name}" && document.documentElement.dataset.theme === zrouterAppearance.resolved()`));
       assert.equal(await main.evalJS('JSON.parse(localStorage.getItem("zrouter-appearance"))?.theme || "light"'), name);
     };
-    const views = ["dashboard","clients","routes","authenticity","settings"];
+    const views = ["dashboard","clients","routes","authenticity","traffic","settings"];
     async function navigate(view) {
       await main.evalJS(`document.querySelector('[data-view=${view}]').click()`);
       await until(()=>main.evalJS(`document.querySelector("#view").dataset.view === "${view}" && Boolean(document.querySelector("#view .card"))`));
@@ -398,6 +479,17 @@ const server = http.createServer(async (req,res) => {
     assert(await main.evalJS('document.documentElement.scrollWidth <= 880 && document.querySelector(".line-tag").clientWidth > 100'));
     assert(await main.evalJS('document.querySelector("#scope-wrap").getBoundingClientRect().bottom < document.querySelector("#view .card").getBoundingClientRect().top'));
     await screen(main,"dark-compact");
+    await navigate("traffic");
+    await wait(240);
+    assert(await main.evalJS('document.documentElement.scrollWidth <= 880'), "traffic view must not overflow compact 880px width");
+    assert(await main.evalJS('document.querySelectorAll(".traffic-hero-card").length === 3 && document.querySelector(".traffic-page").textContent.includes("谁在耗流量") && document.querySelector(".traffic-page").textContent.includes("TCP/TLS 估算")'));
+    await main.evalJS('document.querySelector("[data-traffic-range=\\"24h\\"]").click()');
+    await until(() => main.evalJS('test.calls.some(([n,a]) => n === "z_traffic_stats" && a.range === "24h")'));
+    await main.evalJS('document.querySelector("[data-traffic-action=preview-image]").click()');
+    await until(() => main.evalJS('document.querySelectorAll(".traffic-preview-card").length >= 2'));
+    await main.evalJS('document.querySelector("[data-traffic-action=reset-auto-caps]").click()');
+    await until(() => main.evalJS('test.calls.some(([n]) => n === "z_reset_all_auto_capabilities")'));
+    await screen(main,"dark-traffic-compact");
     await navigate("settings");
     assert(await main.evalJS('document.querySelector("[name=singleLineBreaker]").checked'));
     assert(await main.evalJS('Boolean(document.querySelector("[data-action=check-update]"))'));
@@ -436,7 +528,7 @@ const server = http.createServer(async (req,res) => {
     assert.equal(await main.evalJS('document.querySelector("#theme-control [aria-pressed=true]").getAttribute("aria-label")'),"深蓝暗夜");
     assert.deepEqual(main.errors,[]);
     assert.deepEqual(menu.errors,[]);
-    console.log("Appearance smoke passed: avatar icon, client selection persistence and fallback, drag regions, routing pages, five pages in both themes, reduced motion, menu sync, health, metrics and companion visibility.");
+    console.log("Appearance smoke passed: avatar icon, client selection persistence and fallback, drag regions, routing pages, six pages in both themes, reduced motion, menu sync, health, metrics and companion visibility.");
   } finally {
     sessions.forEach(session=>session.close());
     const done = once(browserProcess,"exit");

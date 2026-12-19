@@ -15,6 +15,7 @@ pub(crate) mod routing;
 pub(crate) mod secrets;
 mod shell;
 mod storage;
+pub(crate) mod traffic;
 mod upstream;
 
 use std::sync::Arc;
@@ -784,6 +785,17 @@ pub fn run() {
             authenticity::z_stop_authenticity,
             authenticity::z_export_authenticity,
             monitor::z_check_update,
+            traffic::z_traffic_stats,
+            traffic::z_traffic_config,
+            traffic::z_traffic_capabilities,
+            traffic::z_set_traffic_capability_override,
+            traffic::z_reset_traffic_capability,
+            traffic::z_reset_all_auto_capabilities,
+            traffic::z_authorize_files_scope,
+            traffic::z_preview_image_optimization,
+            traffic::z_export_traffic_diagnostics,
+            traffic::z_clear_traffic_cache,
+            traffic::z_clear_traffic_logs,
             z_logs,
             diagnostics::z_packet,
             diagnostics::z_replay,

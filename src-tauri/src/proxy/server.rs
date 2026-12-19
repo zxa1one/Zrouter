@@ -123,6 +123,8 @@ pub struct ProxyState {
     pub app_handle: Option<tauri::AppHandle>,
     /// 故障转移切换管理器
     pub failover_manager: Arc<FailoverSwitchManager>,
+    /// 网络流量优化器（增量上下文、图片优化、传输压缩与统计）
+    pub traffic_optimizer: Arc<super::traffic_optimizer::TrafficOptimizer>,
 }
 
 /// 代理HTTP服务器
@@ -139,7 +141,14 @@ pub struct ProxyServer {
 impl ProxyState {
     /// 测试用：用这个数据库、其余都是默认值的状态。
     pub(crate) fn for_test(db: Arc<Database>) -> Self {
-        ProxyServer::new(ProxyConfig::default(), db, None).state
+        let mut server = ProxyServer::new(ProxyConfig::default(), db, None);
+        server.state.traffic_optimizer = super::traffic_optimizer::TrafficOptimizer::new_isolated(
+            super::traffic_optimizer::TrafficOptimizerConfig {
+                mode: super::traffic_optimizer::TrafficMode::Raw,
+                ..Default::default()
+            },
+        );
+        server.state
     }
 }
 
@@ -150,7 +159,23 @@ impl ProxyServer {
         db: Arc<Database>,
         app_handle: Option<tauri::AppHandle>,
     ) -> Self {
-        Self::new_with_failover_state(config, db, app_handle, None)
+        let mut server = Self::new_with_failover_state(config, db, app_handle, None);
+        server.state.traffic_optimizer = super::traffic_optimizer::TrafficOptimizer::new_isolated(
+            super::traffic_optimizer::TrafficOptimizerConfig {
+                mode: super::traffic_optimizer::TrafficMode::Raw,
+                ..Default::default()
+            },
+        );
+        server
+    }
+
+    #[cfg(test)]
+    pub fn with_traffic_optimizer(
+        mut self,
+        optimizer: Arc<super::traffic_optimizer::TrafficOptimizer>,
+    ) -> Self {
+        self.state.traffic_optimizer = optimizer;
+        self
     }
 
     pub(crate) fn new_with_failover_state(
@@ -176,6 +201,7 @@ impl ProxyServer {
             copilot_auto_sessions: Arc::new(AutoSessionManager::default()),
             app_handle,
             failover_manager,
+            traffic_optimizer: super::traffic_optimizer::TrafficOptimizer::global(),
         };
 
         Self {

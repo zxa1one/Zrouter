@@ -356,6 +356,18 @@ impl Database {
         Ok(db)
     }
 
+    #[cfg(test)]
+    pub(crate) fn open_file_for_test(path: &std::path::Path) -> Result<Self, AppError> {
+        let conn = Connection::open(path).map_err(|e| AppError::Database(e.to_string()))?;
+        let read_cache = Arc::new(read_cache::ProxyReadCache::default());
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            log_count_cache: Arc::new(Mutex::new(None)),
+            read_cache,
+            route_revisions: Arc::default(),
+        })
+    }
+
     pub(crate) fn get_auto_vacuum_mode(conn: &Connection) -> Result<i32, AppError> {
         conn.query_row("PRAGMA auto_vacuum;", [], |row| row.get(0))
             .map_err(|e| AppError::Database(format!("读取 auto_vacuum 失败: {e}")))

@@ -215,6 +215,10 @@ fn test_forwarder(
         copilot_auto_sessions: Arc::new(
             super::super::copilot_auto_session::AutoSessionManager::default(),
         ),
+        traffic_optimizer: None,
+        traffic_acc: std::sync::Mutex::new(None),
+        traffic_budget: std::sync::Mutex::new(None),
+        last_retry_after: std::sync::Mutex::new(None),
     }
 }
 

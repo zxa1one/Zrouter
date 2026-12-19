@@ -8,7 +8,7 @@ const companion = createCompanionStage(invoke, notice);
 const readyAt = Date.now();
 const titles = {
   dashboard: "路由控制中心", clients: "客户端接入", routes: "线路与备用队列",
-  authenticity: "模型鉴真", settings: "本地路由服务设置",
+  authenticity: "模型鉴真", traffic: "流量监控与优化", settings: "本地路由服务设置",
 };
 const apps = { claude: "Claude Code", codex: "Codex CLI", gemini: "Gemini CLI" };
 const wire = { claude: "Messages", codex: "Responses", gemini: "Gemini" };
@@ -81,6 +81,9 @@ const authenticity = createModelAuthenticity({
   invoke, notice: (message, success) => success ? toast(message) : notice(message), openDialog, render, apps, formats, html, attr, icon, pill, sectionTitle,
   openRoutes: () => setView("routes"),
 });
+const trafficMonitor = createTrafficMonitor({
+  invoke, notice, toast, render, apps, html, attr, icon, pill, sectionTitle, checked, selected,
+});
 const throughput = (bytes) => `${(bytes / 1000).toFixed(1)} KB/s`;
 const countLabel = (value) => Number(value || 0).toLocaleString("zh-CN");
 const usdLabel = (value) => {
@@ -147,6 +150,7 @@ async function refresh() {
       requestView === "dashboard" || requestView === "routes"
         ? invoke("z_logs", { filters: logFilters })
         : Promise.resolve(null),
+      requestView === "traffic" ? trafficMonitor.refresh() : Promise.resolve(null),
     ]);
     const asMap = (values) => Object.fromEntries(ids.map((id, index) => [id, values[index]]));
     data = { ...desktop, lines: asMap(lines), overviews: asMap(overviews), queues: asMap(queues) };
@@ -437,6 +441,9 @@ function render() {
     return;
   }
   if (settingsFocused && renderKey?.startsWith("settings")) return;
+  const trafficFormFocused = view === "traffic" && $("view").contains(document.activeElement)
+    && Boolean(document.activeElement?.closest("#traffic-config-form"));
+  if (trafficFormFocused && renderKey?.startsWith("traffic")) return;
   const dashboardFilterFocused = view === "dashboard" && $("view").contains(document.activeElement)
     && document.activeElement?.matches("[data-log-status]");
   const recovery = data.recovery;
@@ -450,7 +457,7 @@ function render() {
   const recoveryShown = Boolean(recoveryMarkup);
   const newlyShown = recoveryShown && !$("view").hasAttribute("data-recovery");
   $("view").toggleAttribute("data-recovery", recoveryShown);
-  const output = recoveryMarkup + { dashboard, clients: clientsView, routes: routesView, authenticity: authenticity.layout, settings: settingsView }[view]();
+  const output = recoveryMarkup + { dashboard, clients: clientsView, routes: routesView, authenticity: authenticity.layout, traffic: trafficMonitor.layout, settings: settingsView }[view]();
   const key = `${view}:${output}`;
   if (!dashboardFilterFocused && renderKey !== key) {
     renderKey = key;
@@ -1354,6 +1361,10 @@ $("dialog-form").addEventListener("submit", (event) => {
 });
 
 $("view").addEventListener("submit", (event) => {
+  if (trafficMonitor.handleSubmit(event.target)) {
+    event.preventDefault();
+    return;
+  }
   if (event.target.id !== "settings-form") return;
   event.preventDefault();
   const form = event.target;
@@ -1375,6 +1386,7 @@ $("view").addEventListener("submit", (event) => {
 
 $("view").addEventListener("change", (event) => {
   const input = event.target;
+  if (trafficMonitor.handleChange(input)) return;
   if (input.id === "appearance-reduced") appearance.save({ reduced: input.checked });
   if (input.id === "appearance-theme") appearance.save({ theme: input.value });
   if (input.dataset.mediaOption) companion.setOption(input.dataset.mediaOption, input.checked);
@@ -1401,6 +1413,7 @@ $("view").addEventListener("change", (event) => {
 });
 
 $("view").addEventListener("click", (event) => {
+  if (trafficMonitor.handleClick(event.target)) return;
   const mediaProfile = event.target.closest("[data-media-profile]");
   if (mediaProfile) {
     companion.selectProfile(mediaProfile.dataset.mediaProfile);

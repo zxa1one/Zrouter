@@ -1,6 +1,6 @@
 [package]
 name = "zrouter"
-version = "1.2.0"
+version = "3.0.0"
 description = "Zrouter local routing client powered by the CC Switch Rust engine"
 authors = ["Jason Young"]
 license = "MIT"
@@ -88,8 +88,9 @@ tempfile = "3"
 url = "2.5"
 auto-launch = "0.5"
 base64 = "0.22"
-# 校验自定义供应商图标；tauri 经 image 已依赖同一版本，不增加编译量
+# 校验自定义供应商图标与流量优化图片压缩；tauri 已依赖同一 image/png 版本，zune-jpeg 仅用于纯 Rust JPEG 编解码
 png = "0.18"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 rusqlite = { version = "0.31", features = ["bundled", "backup", "hooks"] }
 indexmap = { version = "2", features = ["serde"] }
 rust_decimal = "1.33"

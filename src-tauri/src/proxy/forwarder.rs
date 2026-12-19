@@ -72,6 +72,11 @@ use tokio::sync::RwLock;
 
 const PROXY_AUTH_PLACEHOLDER: &str = "PROXY_MANAGED";
 
+/// 记录客户端原始发给本地代理的 `Content-Encoding`（在解压剥头前捕获），
+/// 供流量优化器在兼容的上游优先匹配相同的传输压缩算法（如 zstd）。
+#[derive(Debug, Clone)]
+pub(crate) struct ClientInboundEncoding(pub String);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodexUpstreamFormat {
     NativeResponses,
@@ -214,6 +219,11 @@ pub struct RequestForwarder {
     #[cfg(test)]
     test_copilot_auth: Option<Arc<RwLock<CopilotAuthManager>>>,
     pub(crate) copilot_auto_sessions: Arc<super::copilot_auto_session::AutoSessionManager>,
+    traffic_optimizer: Option<Arc<super::traffic_optimizer::TrafficOptimizer>>,
+    traffic_acc: std::sync::Mutex<Option<super::traffic_optimizer::RequestTrafficAccumulator>>,
+    traffic_budget: std::sync::Mutex<Option<super::traffic_optimizer::RequestRetryBudget>>,
+    /// 最近一次 429 上游响应头解析出的 `Retry-After` 等待时长（避免在错误传递中丢失）。
+    last_retry_after: std::sync::Mutex<Option<std::time::Duration>>,
 }
 
 impl RequestForwarder {
@@ -382,7 +392,60 @@ impl RequestForwarder {
             copilot_auto_sessions: Arc::new(
                 super::copilot_auto_session::AutoSessionManager::default(),
             ),
+            traffic_optimizer: None,
+            traffic_acc: std::sync::Mutex::new(None),
+            traffic_budget: std::sync::Mutex::new(None),
+            last_retry_after: std::sync::Mutex::new(None),
         }
+    }
+
+    pub fn traffic_optimizer(
+        mut self,
+        optimizer: Arc<super::traffic_optimizer::TrafficOptimizer>,
+    ) -> Self {
+        self.traffic_optimizer = Some(optimizer);
+        self
+    }
+
+    fn flush_failed_traffic(&self, error: &ProxyError) {
+        let Some(opt) = &self.traffic_optimizer else {
+            return;
+        };
+        let acc = self
+            .traffic_acc
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let Some(mut acc) = acc else {
+            return;
+        };
+        if acc.primary_wire_bytes.is_none()
+            && acc.files_upload_bytes == 0
+            && acc.raw_request_bytes == 0
+        {
+            return;
+        }
+        if let Ok(mut bguard) = self.traffic_budget.lock() {
+            if let Some(budget) = bguard.take() {
+                if acc.diagnostic_errors.is_empty() && !budget.errors.is_empty() {
+                    acc.diagnostic_errors = budget.errors;
+                }
+            }
+        }
+        let status = super::error_mapper::map_proxy_error_to_status(error);
+        let outcome = if matches!(error, ProxyError::ForwardFailed(m) if m.to_ascii_lowercase().contains("cancel"))
+        {
+            super::traffic_optimizer::RequestOutcome::Cancelled
+        } else {
+            super::traffic_optimizer::RequestOutcome::Failed
+        };
+        let record = acc.into_record(status, outcome, 0, None);
+        crate::route_desktop::traffic::record_async(
+            Arc::new(self.router.database().clone()),
+            self.app_handle.clone(),
+            record,
+            opt.config_snapshot(),
+        );
     }
 
     pub fn copilot_auto_sessions(
@@ -907,6 +970,53 @@ impl RequestForwarder {
             });
         }
 
+        // 每次客户端请求初始化独立的流量累加器与全链路共享重试预算（首发 + 文件上传 + 兼容回退 + 故障转移共享）
+        if let Some(opt) = &self.traffic_optimizer {
+            let resolved_session = super::traffic_optimizer::resolve_traffic_session(
+                &headers,
+                body.initial(),
+                &self.session_id,
+                self.session_client_provided,
+            );
+            let initial_raw_len = super::traffic_optimizer::json_byte_len(body.initial());
+            let policy = opt.config_snapshot().effective();
+            let overall_deadline = if !self.non_streaming_timeout.is_zero() {
+                Some(std::time::Instant::now() + self.non_streaming_timeout.saturating_mul(2))
+            } else {
+                None
+            };
+            let planned_files_allowance = if policy.files_api_upload
+                && !policy.authorized_file_scopes.is_empty()
+            {
+                count_inline_images_capped(body.initial(), 16)
+            } else {
+                0
+            };
+            let max_total_attempts = self
+                .max_attempts
+                .saturating_add(2)
+                .max(2)
+                .saturating_add(planned_files_allowance);
+            let max_total_bytes = policy.compute_wire_byte_budget(initial_raw_len);
+            let has_tools =
+                super::traffic_optimizer::request_contains_tool_execution_context(body.initial());
+            if let Ok(mut guard) = self.traffic_acc.lock() {
+                let mut acc = super::traffic_optimizer::RequestTrafficAccumulator::new(
+                    app_type.as_str(),
+                    &resolved_session.id,
+                );
+                acc.lock_raw_baseline_once(initial_raw_len);
+                *guard = Some(acc);
+            }
+            if let Ok(mut bguard) = self.traffic_budget.lock() {
+                *bguard = Some(super::traffic_optimizer::RequestRetryBudget::new(
+                    max_total_attempts,
+                    max_total_bytes,
+                    overall_deadline,
+                    has_tools,
+                ));
+            }
+        }
         let mut last_error = None;
         let mut last_provider = None;
         let mut attempted_providers = 0usize;
@@ -915,7 +1025,7 @@ impl RequestForwarder {
             !self.routing_state_enabled() || (!self.desktop_routing && providers.len() == 1);
 
         // 依次尝试每个供应商
-        for provider in providers.iter() {
+        for (provider_idx, provider) in providers.iter().enumerate() {
             // 整流器重试标记：每个 provider 独立持有，避免标记跨 provider 短路故障转移
             // —— 首家 provider 整流后被 5xx/timeout 击落时，下家仍能用整流后的请求体走整流流程
             let mut rectifier_retried = false;
@@ -1485,8 +1595,116 @@ impl RequestForwarder {
                             );
                             log::warn!("[{app_type_str}] [{log_code}] {log_message}");
 
+                            // 大请求重传保护与全链路共享重试预算校验：
+                            // 防止网络异常时反复重传几十 MiB（包括“小首发 + 大回退”后继续跨供应商重传）
+                            let (large_guard_triggered, budget_exhausted_reason) = {
+                                let opt_policy = self
+                                    .traffic_optimizer
+                                    .as_ref()
+                                    .map(|opt| opt.config_snapshot().effective());
+                                let large_hit = opt_policy
+                                    .as_ref()
+                                    .filter(|p| p.large_request_retry_guard)
+                                    .is_some_and(|policy| {
+                                        let sent = self
+                                            .traffic_acc
+                                            .lock()
+                                            .ok()
+                                            .and_then(|g| {
+                                                g.as_ref().map(|a| {
+                                                    a.primary_wire_bytes
+                                                        .unwrap_or(0)
+                                                        .max(a.raw_request_bytes)
+                                                })
+                                            })
+                                            .unwrap_or(0);
+                                        sent >= policy.large_request_threshold_bytes as u64
+                                            && attempted_providers >= 2
+                                    });
+                                let planned_next_wire = self
+                                    .traffic_acc
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| {
+                                        g.as_ref().map(|a| {
+                                            if a.incremental_used {
+                                                a.raw_request_bytes
+                                            } else {
+                                                a.primary_wire_bytes
+                                                    .unwrap_or(a.raw_request_bytes)
+                                            }
+                                        })
+                                    })
+                                    .unwrap_or(0);
+                                let budget_hit = self
+                                    .traffic_budget
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| {
+                                        g.as_ref().and_then(|b| {
+                                            b.check_next_provider_budget(planned_next_wire)
+                                                .err()
+                                                .map(|denial| denial.as_str())
+                                        })
+                                    });
+                                (large_hit, budget_hit)
+                            };
+
+                            // 429 遵循 Retry-After 等待提示：优先读取上游 HTTP Retry-After 响应头，
+                            // 其次回退到错误正文中的 retry_after 字段；绝不做固定 2 秒截断而提前重试；
+                            // 若所需等待时间超过当前请求剩余预算/截止时间，立即安全结束不再等待或重发。
+                            let header_retry_after = self
+                                .last_retry_after
+                                .lock()
+                                .ok()
+                                .and_then(|mut slot| slot.take());
+                            let body_retry_after = match super::traffic_optimizer::classify_upstream_error(
+                                &e, None, false, false, None,
+                            ) {
+                                super::traffic_optimizer::UpstreamErrorClass::RateLimit {
+                                    retry_after,
+                                } => retry_after,
+                                _ => None,
+                            };
+                            let rate_limit_wait = header_retry_after.or(body_retry_after);
+                            let retry_after_exceeds_budget =
+                                if let Some(wait) = rate_limit_wait {
+                                    let deadline_opt = self
+                                        .traffic_budget
+                                        .lock()
+                                        .ok()
+                                        .and_then(|g| g.as_ref().and_then(|b| b.deadline));
+                                    if let Some(deadline) = deadline_opt {
+                                        let remaining = deadline
+                                            .saturating_duration_since(std::time::Instant::now());
+                                        wait >= remaining
+                                    } else {
+                                        wait > std::time::Duration::from_secs(30)
+                                    }
+                                } else {
+                                    false
+                                };
+
                             last_error = Some(e);
                             last_provider = Some(provider.clone());
+                            if large_guard_triggered
+                                || budget_exhausted_reason.is_some()
+                                || retry_after_exceeds_budget
+                            {
+                                log::warn!(
+                                    "[{app_type_str}] [TrafficGuard] 触发重传/预算/限流退避保护（attempted={attempted_providers}, large_guard={large_guard_triggered}, budget={budget_exhausted_reason:?}, retry_after_exceeds_budget={retry_after_exceeds_budget}），停止继续故障转移"
+                                );
+                                break;
+                            }
+                            let has_more_providers = provider_idx + 1 < providers.len()
+                                && attempted_providers < self.max_attempts;
+                            if has_more_providers {
+                                if let Some(wait) = rate_limit_wait {
+                                    if !wait.is_zero() {
+                                        tokio::time::sleep(wait).await;
+                                    }
+                                }
+                            }
                             // 继续尝试下一个供应商
                             continue;
                         }
@@ -1507,6 +1725,7 @@ impl RequestForwarder {
                                 )
                                 .await;
                             }
+                            self.flush_failed_traffic(&e);
                             return Err(self.finish_neutral_failure(e, provider).await);
                         }
                     }
@@ -1518,6 +1737,7 @@ impl RequestForwarder {
             // providers 列表非空，但全部被熔断器拒绝（典型：HalfOpen 探测名额被占用）
             self.record_failed_request("所有供应商暂时不可用（熔断器限制）".to_string())
                 .await;
+            self.flush_failed_traffic(&ProxyError::NoAvailableProvider);
             return Err(ForwardError {
                 error: ProxyError::NoAvailableProvider,
                 provider: None,
@@ -1535,8 +1755,10 @@ impl RequestForwarder {
             log::warn!("[{app_type_str}] [{log_code}] {log_message}");
         }
 
+        let final_err = last_error.unwrap_or(ProxyError::MaxRetriesExceeded);
+        self.flush_failed_traffic(&final_err);
         Err(ForwardError {
-            error: last_error.unwrap_or(ProxyError::MaxRetriesExceeded),
+            error: final_err,
             provider: last_provider,
             outbound_model: self.last_outbound_model(),
         })
@@ -1625,6 +1847,9 @@ impl RequestForwarder {
         }
         *codex_upstream_format_out = None;
         self.set_last_outbound_model(None);
+        if let Ok(mut slot) = self.last_retry_after.lock() {
+            *slot = None;
+        }
         // 使用适配器提取 base_url
         let gemini_original = (*app_type == AppType::Gemini && *method == http::Method::POST)
             .then(|| super::handler_context::extract_gemini_model_from_path(endpoint))
@@ -2691,15 +2916,376 @@ impl RequestForwarder {
         }
         .build(headers);
 
+        // --- 网络流量优化管线（图片去重/智能压缩 + 隐私尊重增量上下文 / 授权同源 Files API + 传输压缩）---
+        let mut traffic_pending_commit: Option<super::traffic_optimizer::PendingIncrementalCommit> =
+            None;
+        let mut traffic_incremental_fallback: Option<(Value, String, String)> = None;
+        let mut traffic_files_fallback: Option<(Value, String, Vec<String>)> = None;
+        let mut traffic_scope: Option<super::traffic_optimizer::CapabilityScope> = None;
+        let mut traffic_inc_probe_lease: Option<super::traffic_optimizer::capabilities::ProbeLease> =
+            None;
+        let mut traffic_files_probe_lease: Option<
+            super::traffic_optimizer::capabilities::ProbeLease,
+        > = None;
+        let mut traffic_enc_probe_lease: Option<super::traffic_optimizer::capabilities::ProbeLease> =
+            None;
+        let mut traffic_wire_encoding: Option<&'static str> = None;
+        let mut traffic_plain_bytes_for_fallback: Option<Vec<u8>> = None;
+        let mut traffic_full_post_image_len: Option<u64> = None;
+        let mut traffic_image_opt_saved: u64 = 0;
+        let db_for_caps = self.router.database();
+
+        let protocol_label = if let Some(fmt) = codex_upstream_format {
+            match fmt {
+                CodexUpstreamFormat::NativeResponses => "openai_responses",
+                CodexUpstreamFormat::ChatCompletions => "openai_chat",
+                CodexUpstreamFormat::Anthropic => "anthropic",
+            }
+        } else if let Some(fmt) = resolved_claude_api_format.as_deref() {
+            fmt
+        } else if matches!(app_type, AppType::Gemini) {
+            "gemini_native"
+        } else {
+            "passthrough"
+        };
+
+        let is_body_method = !matches!(method, &http::Method::GET | &http::Method::HEAD);
+        if is_body_method {
+            if let Some(opt) = &self.traffic_optimizer {
+                let policy = opt.config_snapshot().effective();
+                let auth_material = log_secrets.first().map(String::as_str).unwrap_or("");
+                let resolved_session = super::traffic_optimizer::resolve_traffic_session(
+                    headers,
+                    &filtered_body,
+                    &self.session_id,
+                    self.session_client_provided,
+                );
+                let scope = super::traffic_optimizer::CapabilityScope::build(
+                    &provider.id,
+                    &url,
+                    auth_material,
+                    protocol_label,
+                    outbound_model.as_deref().unwrap_or(""),
+                );
+                let auth_endpoint_scope = scope.auth_endpoint_scope();
+                let inc_scope_key =
+                    scope.scope_key_for(super::traffic_optimizer::CapabilityKind::IncrementalContext);
+                let files_scope_key =
+                    scope.scope_key_for(super::traffic_optimizer::CapabilityKind::FilesApi);
+                let chain_key =
+                    super::traffic_optimizer::build_chain_key(&scope, &resolved_session.id);
+
+                // 1. 审计并（非 Raw 模式时）智能优化图片；按账号+端点+会话+策略 4 维隔离缓存，身份不可靠时不复用跨请求缓存
+                let image_scope = if resolved_session.reliable {
+                    format!("{auth_endpoint_scope}:{}", resolved_session.id)
+                } else {
+                    format!("{auth_endpoint_scope}:once:{}", uuid::Uuid::new_v4().simple())
+                };
+                let mut image_report = opt.images.inspect_and_optimize_body_scoped(
+                    &mut filtered_body,
+                    &image_scope,
+                    resolved_session.reliable,
+                    &policy,
+                );
+                let image_opt_saved = image_report
+                    .raw_image_bytes
+                    .saturating_sub(image_report.optimized_image_bytes);
+                traffic_image_opt_saved = image_opt_saved;
+
+                let is_eligible_native_responses = matches!(
+                    codex_upstream_format,
+                    Some(CodexUpstreamFormat::NativeResponses)
+                ) && !codex_official_auth_passthrough
+                    && !provider.is_codex_oauth()
+                    && !is_copilot;
+
+                let mut used_incremental = false;
+                let mut used_files_api = false;
+                let mut full_post_image_len: Option<u64> = None;
+
+                // 2. Responses API 增量上下文（previous_response_id）：
+                //    - 严禁将客户端明确的 store=false 静默改为 true；
+                //    - 仅在可靠会话身份下启用，且受 SQLite 能力矩阵与并发单飞探测合并控制。
+                let client_allows_remote_store =
+                    filtered_body.get("store") != Some(&Value::Bool(false));
+                if policy.incremental_context
+                    && is_eligible_native_responses
+                    && resolved_session.reliable
+                    && client_allows_remote_store
+                {
+                    let has_chain = opt.incremental.has_active_session_chain(&chain_key);
+                    let (inc_allowed, lease_opt) = if has_chain {
+                        let (gate, lease) = opt.capabilities.evaluate_and_acquire_probe(
+                            &scope,
+                            super::traffic_optimizer::CapabilityKind::IncrementalContext,
+                        );
+                        match gate {
+                            super::traffic_optimizer::CapabilityGate::Allowed => (true, None),
+                            super::traffic_optimizer::CapabilityGate::NeedsProbe => (true, lease),
+                            super::traffic_optimizer::CapabilityGate::Blocked(_) => (false, None),
+                        }
+                    } else {
+                        // 首轮不消耗探测租约（首轮发送完整上下文），但若能力已被手动禁用或已确认不支持/冷却，则不必建立链
+                        let (gate, _lease) = opt.capabilities.evaluate_and_acquire_probe(
+                            &scope,
+                            super::traffic_optimizer::CapabilityKind::IncrementalContext,
+                        );
+                        (
+                            !matches!(gate, super::traffic_optimizer::CapabilityGate::Blocked(_)),
+                            None,
+                        )
+                    };
+
+                    if inc_allowed {
+                        let (rewrite, pending) = opt.incremental.prepare_responses_request(
+                            &chain_key,
+                            &filtered_body,
+                            true,
+                        );
+                        if let Some(rw) = rewrite {
+                            let pre_inc_len =
+                                super::traffic_optimizer::json_byte_len(&filtered_body);
+                            full_post_image_len = Some(pre_inc_len);
+                            traffic_incremental_fallback =
+                                Some((filtered_body, inc_scope_key.clone(), chain_key.clone()));
+                            filtered_body = rw.body;
+                            traffic_pending_commit = Some(rw.pending_commit);
+                            traffic_inc_probe_lease = lease_opt;
+                            used_incremental = true;
+                            log::info!(
+                                "[Traffic] Responses 增量上下文命中: provider={}, prev={}, 跳过 {} 条历史, 仅发送 {} 条增量",
+                                provider.id,
+                                super::traffic_optimizer::mask_identifier(&rw.previous_response_id),
+                                rw.skipped_prefix_items,
+                                rw.delta_items
+                            );
+                        } else if let Some(pending) = pending {
+                            let pre_len = super::traffic_optimizer::json_byte_len(&filtered_body);
+                            full_post_image_len = Some(pre_len);
+                            // 仅在携带图片、大正文或客户端显式 store: true 时追踪首轮链条，绝不改写 store 字段
+                            let explicit_store_true =
+                                filtered_body.get("store") == Some(&Value::Bool(true));
+                            if explicit_store_true
+                                || image_report.image_count > 0
+                                || pre_len >= 64 * 1024
+                            {
+                                traffic_pending_commit = Some(pending);
+                            }
+                        }
+                    }
+                }
+
+                // 3. 同一供应商 Files API 复用：
+                //    - 默认关闭；必须用户显式开启且针对当前账号+端点作用域单独授权；
+                //    - 严禁跨来源转发凭据、绝不替换用户主动提供的 file_id；
+                //    - 受能力矩阵、并发单飞探测合并与全链路字节预算约束。
+                if !used_incremental
+                    && is_eligible_native_responses
+                    && resolved_session.reliable
+                    && policy.allows_files_upload_for(&auth_endpoint_scope)
+                    && image_report.duplicate_image_count > 0
+                {
+                    let (files_gate, files_lease) = opt.capabilities.evaluate_and_acquire_probe(
+                        &scope,
+                        super::traffic_optimizer::CapabilityKind::FilesApi,
+                    );
+                    if !matches!(
+                        files_gate,
+                        super::traffic_optimizer::CapabilityGate::Blocked(_)
+                    ) {
+                        let dup_hashes: std::collections::HashSet<String> = image_report
+                            .distinct_images
+                            .iter()
+                            .filter(|d| d.seen_before_in_session)
+                            .map(|d| d.body_sha256_hex.clone())
+                            .collect();
+                        if !dup_hashes.is_empty() {
+                            if full_post_image_len.is_none() {
+                                full_post_image_len =
+                                    Some(super::traffic_optimizer::json_byte_len(&filtered_body));
+                            }
+                            let backup_before_files = filtered_body.clone();
+                            let mut budget_snapshot = self
+                                .traffic_budget
+                                .lock()
+                                .ok()
+                                .and_then(|mut g| g.take());
+                            let files_outcome =
+                                super::traffic_optimizer::try_rewrite_responses_images_with_files_api(
+                                    &opt.incremental,
+                                    &auth_endpoint_scope,
+                                    &resolved_session.id,
+                                    &url,
+                                    &auth_headers,
+                                    &listen_address,
+                                    listen_port,
+                                    &mut filtered_body,
+                                    &dup_hashes,
+                                    budget_snapshot.as_mut(),
+                                )
+                                .await;
+                            if let Some(b) = budget_snapshot {
+                                if let Ok(mut bg) = self.traffic_budget.lock() {
+                                    *bg = Some(b);
+                                }
+                            }
+
+                            // 将实际发生的首次文件上传字节（含 multipart 表单开销）逐条记入逻辑请求账本；缓存命中 uploads 为空，绝不重复算上传
+                            if !files_outcome.uploads.is_empty() {
+                                if let Ok(mut guard) = self.traffic_acc.lock() {
+                                    if let Some(acc) = guard.as_mut() {
+                                        for up in &files_outcome.uploads {
+                                            acc.record_file_upload(
+                                                &provider.id,
+                                                up.wire_bytes,
+                                                up.status_code,
+                                                up.is_estimated,
+                                                &up.error_class,
+                                                &up.error_summary,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+
+                            if let Some((status, reason)) = files_outcome.unsupported_signal {
+                                opt.capabilities.mark_auto_unsupported(
+                                    Some(db_for_caps),
+                                    &files_scope_key,
+                                    super::traffic_optimizer::CapabilityKind::FilesApi,
+                                    Some(status),
+                                    &reason,
+                                );
+                            } else if let Some((status, reason)) = files_outcome.transient_signal {
+                                opt.capabilities.mark_auto_cooldown(
+                                    Some(db_for_caps),
+                                    &files_scope_key,
+                                    super::traffic_optimizer::CapabilityKind::FilesApi,
+                                    status,
+                                    &reason,
+                                    None,
+                                );
+                            }
+
+                            if files_outcome.replaced_count > 0 {
+                                used_files_api = true;
+                                traffic_files_probe_lease = files_lease;
+                                image_report.optimized_image_bytes = image_report
+                                    .optimized_image_bytes
+                                    .saturating_sub(files_outcome.saved_inline_bytes);
+                                traffic_files_fallback = Some((
+                                    backup_before_files,
+                                    files_scope_key.clone(),
+                                    files_outcome.used_keys,
+                                ));
+                                log::info!(
+                                    "[Traffic] 同源 Files API 复用 {} 张重复图片，减少约 {} KiB 内联载荷",
+                                    files_outcome.replaced_count,
+                                    files_outcome.saved_inline_bytes / 1024
+                                );
+                            }
+                        }
+                    }
+                }
+
+                traffic_scope = Some(scope);
+                traffic_full_post_image_len = full_post_image_len;
+                // 记录应用层统计元数据（原始基准已在逻辑请求初始化时锁定一次，此处不覆盖）
+                if let Ok(mut guard) = self.traffic_acc.lock() {
+                    if let Some(acc) = guard.as_mut() {
+                        acc.provider_id = provider.id.clone();
+                        acc.provider_name = provider.name.clone();
+                        acc.model = outbound_model.clone().unwrap_or_default();
+                        acc.protocol = protocol_label.to_owned();
+                        acc.optimization_mode = policy.mode.as_str().to_owned();
+                        acc.image_count = image_report.image_count as u32;
+                        acc.duplicate_image_count = image_report.duplicate_image_count as u32;
+                        acc.raw_image_bytes = image_report.raw_image_bytes;
+                        acc.duplicate_image_bytes = image_report.duplicate_image_bytes;
+                        acc.optimized_image_bytes = image_report.optimized_image_bytes;
+                        acc.cache_hits = image_report.cache_hits as u32;
+                        acc.incremental_used = used_incremental;
+                        acc.files_api_used = used_files_api;
+                    }
+                }
+            }
+        }
+
         // 序列化请求体。GET/HEAD 是 idempotent/safe 方法，按 HTTP 语义不应携带 body；
         // 强行附带 JSON body 会让某些上游（如 Google Gemini 的 models.list）拒绝请求。
-        let body_bytes = if matches!(method, &http::Method::GET | &http::Method::HEAD) {
+        let plain_body_bytes = if !is_body_method {
             Vec::new()
         } else {
             serde_json::to_vec(&filtered_body).map_err(|e| {
                 ProxyError::Internal(format!("Failed to serialize request body: {e}"))
             })?
         };
+
+        // 4. 兼容感知的请求体传输压缩（gzip / zstd 独立能力管理 + 并发探测合并）
+        let mut wire_body_bytes = plain_body_bytes;
+        if is_body_method {
+            if let Some(opt) = &self.traffic_optimizer {
+                let plain_len = wire_body_bytes.len() as u64;
+                if let Ok(mut guard) = self.traffic_acc.lock() {
+                    if let Some(acc) = guard.as_mut() {
+                        acc.optimized_request_bytes = plain_len;
+                        acc.lock_raw_baseline_once(
+                            traffic_full_post_image_len
+                                .unwrap_or(plain_len)
+                                .saturating_add(traffic_image_opt_saved),
+                        );
+                    }
+                }
+
+                let policy = opt.config_snapshot().effective();
+                let client_used_zstd = extensions
+                    .get::<ClientInboundEncoding>()
+                    .is_some_and(|e| e.0.contains("zstd"));
+                let mut blocked_encodings = traffic_scope
+                    .as_ref()
+                    .map(|s| opt.capabilities.blocked_encodings(s))
+                    .unwrap_or_default();
+
+                // 按偏好依次选取可用且未被并发探测锁定的编码（允许关闭增量、保留 gzip，或单独禁用 zstd）
+                while let Some(enc) = super::traffic_optimizer::choose_wire_encoding(
+                    policy.body_compression,
+                    wire_body_bytes.len(),
+                    client_used_zstd,
+                    &blocked_encodings,
+                ) {
+                    let enc_cap = if enc == "zstd" {
+                        super::traffic_optimizer::CapabilityKind::Zstd
+                    } else {
+                        super::traffic_optimizer::CapabilityKind::Gzip
+                    };
+                    let mut acquired_lease = None;
+                    if let Some(scope) = traffic_scope.as_ref() {
+                        let (gate, lease) =
+                            opt.capabilities.evaluate_and_acquire_probe(scope, enc_cap);
+                        match gate {
+                            super::traffic_optimizer::CapabilityGate::Blocked(_) => {
+                                blocked_encodings.insert(enc.to_owned());
+                                continue;
+                            }
+                            super::traffic_optimizer::CapabilityGate::NeedsProbe => {
+                                acquired_lease = lease;
+                            }
+                            super::traffic_optimizer::CapabilityGate::Allowed => {}
+                        }
+                    }
+                    if let Ok(Some(compressed)) =
+                        super::traffic_optimizer::compress_request_body(&wire_body_bytes, enc)
+                    {
+                        traffic_plain_bytes_for_fallback = Some(wire_body_bytes);
+                        wire_body_bytes = compressed;
+                        traffic_wire_encoding = Some(enc);
+                        traffic_enc_probe_lease = acquired_lease;
+                    }
+                    break;
+                }
+            }
+        }
+        let body_bytes = wire_body_bytes;
 
         // 确保 content-type 存在
         if !ordered_headers.contains_key(http::header::CONTENT_TYPE) {
@@ -2745,7 +3331,10 @@ impl RequestForwarder {
             crate::redact_url_for_log_with_secrets(&url, &log_secrets)
         };
 
-        crate::route_desktop::diagnostics::outgoing(&body_bytes, &target_for_log, &log_secrets);
+        let diag_preview_bytes = traffic_plain_bytes_for_fallback
+            .as_deref()
+            .unwrap_or(&body_bytes);
+        crate::route_desktop::diagnostics::outgoing(diag_preview_bytes, &target_for_log, &log_secrets);
         // 输出请求信息日志
         let tag = adapter.name();
         let request_model = filtered_body
@@ -2795,7 +3384,65 @@ impl RequestForwarder {
             (Some(auto), Some(line)) => Some(auto.min(line)),
             (auto, line) => auto.or(line),
         };
-        let mut response = self
+        let headers_without_encoding = ordered_headers.clone();
+        if let Some(enc) = traffic_wire_encoding {
+            if let Ok(val) = http::HeaderValue::from_str(enc) {
+                ordered_headers.insert(http::header::CONTENT_ENCODING, val);
+            }
+        }
+
+        let mut current_attempt_slot: Option<usize> = None;
+        let mut current_wire_bytes = body_bytes.len() as u64;
+        if self.traffic_optimizer.is_some() {
+            let enc_str = traffic_wire_encoding.unwrap_or("identity");
+            let is_failover = self
+                .traffic_acc
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|acc| acc.primary_wire_bytes.is_some()))
+                .unwrap_or(false);
+            if is_failover {
+                let allowed = self
+                    .traffic_budget
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.as_mut().map(|b| b.try_consume_failover(current_wire_bytes)))
+                    .unwrap_or(Ok(()));
+                if let Err(denial) = allowed {
+                    log::warn!(
+                        "[Traffic] 跨供应商故障转移发送前被统一预算拦截 (reason={}, planned={}B)",
+                        denial.as_str(),
+                        current_wire_bytes
+                    );
+                    return Err(ProxyError::ForwardFailed(format!(
+                        "traffic_retry_budget_exhausted: {}",
+                        denial.as_str()
+                    )));
+                }
+            } else if let Ok(mut bguard) = self.traffic_budget.lock() {
+                if let Some(b) = bguard.as_mut() {
+                    b.charge_initial_or_auxiliary(current_wire_bytes, true);
+                }
+            }
+            if let Ok(mut guard) = self.traffic_acc.lock() {
+                if let Some(acc) = guard.as_mut() {
+                    let kind = if is_failover {
+                        super::traffic_optimizer::AttemptKind::Failover
+                    } else {
+                        super::traffic_optimizer::AttemptKind::Primary
+                    };
+                    current_attempt_slot = Some(acc.record_wire_send_detailed(
+                        &provider.id,
+                        kind,
+                        current_wire_bytes,
+                        enc_str,
+                        false,
+                    ));
+                }
+            }
+        }
+
+        let initial_send = self
             .send_upstream(
                 &url,
                 &target_for_log,
@@ -2807,7 +3454,842 @@ impl RequestForwarder {
                 preserve_exact_header_case,
                 request_deadline,
             )
-            .await?;
+            .await;
+
+        // 发送阶段断连/超时安全处理：
+        // - 按错误分类区分可安全回退的断连 vs 模糊超时/取消；
+        // - 必须经过全链路共享重试预算校验（尤其拦截“小首发 + 几十 MiB 大回退”超预算）；
+        // - 偶发断连回退成功仅触发有限冷却（cooldown），绝不永久封禁；全量也失败时保留两次错误供诊断。
+        let mut response = match initial_send {
+            Ok(resp) => resp,
+            Err(send_err) => {
+                let err_class = super::traffic_optimizer::classify_upstream_error(
+                    &send_err,
+                    traffic_wire_encoding,
+                    traffic_incremental_fallback.is_some(),
+                    traffic_files_fallback.is_some(),
+                    None,
+                );
+                let first_summary =
+                    super::traffic_optimizer::capabilities::sanitize_reason(&send_err.to_string());
+                if let Ok(mut guard) = self.traffic_acc.lock() {
+                    if let Some(acc) = guard.as_mut() {
+                        if let Some(slot) = current_attempt_slot {
+                            // 发送阶段出错无法确认对端是否收到全部字节，显式标记为估算
+                            acc.finish_attempt(slot, 0, 0, true, err_class.label(), &first_summary);
+                        }
+                    }
+                }
+                if let Ok(mut bguard) = self.traffic_budget.lock() {
+                    if let Some(b) = bguard.as_mut() {
+                        b.record_error("primary_send", None, &err_class, first_summary.clone());
+                    }
+                }
+
+                if let (Some(opt), Some((fallback_body, inc_scope_key, chain_key))) = (
+                    self.traffic_optimizer.as_ref(),
+                    traffic_incremental_fallback.take(),
+                ) {
+                    opt.incremental.invalidate_session_chain(&chain_key);
+                    traffic_pending_commit = None;
+                    let fb_plain = serde_json::to_vec(&fallback_body).map_err(|e| {
+                        ProxyError::Internal(format!("Failed to serialize fallback body: {e}"))
+                    })?;
+                    let fb_plain_len = fb_plain.len() as u64;
+                    let policy = opt.config_snapshot().effective();
+                    let blocked = traffic_scope
+                        .as_ref()
+                        .map(|s| opt.capabilities.blocked_encodings(s))
+                        .unwrap_or_default();
+                    let mut fb_headers = headers_without_encoding.clone();
+                    let (fb_wire, fb_enc, fb_plain_opt) =
+                        match super::traffic_optimizer::choose_wire_encoding(
+                            policy.body_compression,
+                            fb_plain.len(),
+                            false,
+                            &blocked,
+                        ) {
+                            Some(enc) => match super::traffic_optimizer::compress_request_body(
+                                &fb_plain, enc,
+                            ) {
+                                Ok(Some(comp)) => {
+                                    if let Ok(v) = http::HeaderValue::from_str(enc) {
+                                        fb_headers.insert(http::header::CONTENT_ENCODING, v);
+                                    }
+                                    (comp, enc, Some(fb_plain))
+                                }
+                                _ => (fb_plain, "identity", None),
+                            },
+                            None => (fb_plain, "identity", None),
+                        };
+                    let fb_wire_len = fb_wire.len() as u64;
+                    let replay_allowed = self
+                        .traffic_budget
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| {
+                            g.as_mut().map(|b| {
+                                b.try_consume_replay(&err_class, current_wire_bytes, fb_wire_len, false)
+                            })
+                        })
+                        .unwrap_or(Ok(()));
+
+                    if let Err(denial) = replay_allowed {
+                        log::warn!(
+                            "[Traffic] 增量请求断连/超时后未执行全量回退（reason={}，planned={}B）",
+                            denial.as_str(),
+                            fb_wire_len
+                        );
+                        return Err(send_err);
+                    }
+
+                    traffic_plain_bytes_for_fallback = fb_plain_opt;
+                    traffic_wire_encoding = (fb_enc != "identity").then_some(fb_enc);
+                    current_wire_bytes = fb_wire_len;
+                    if let Ok(mut guard) = self.traffic_acc.lock() {
+                        if let Some(acc) = guard.as_mut() {
+                            acc.incremental_used = false;
+                            acc.optimized_request_bytes = fb_plain_len;
+                            current_attempt_slot = Some(acc.record_wire_send_detailed(
+                                &provider.id,
+                                super::traffic_optimizer::AttemptKind::CompatFallback,
+                                fb_wire_len,
+                                fb_enc,
+                                false,
+                            ));
+                        }
+                    }
+                    match self
+                        .send_upstream(
+                            &url,
+                            &target_for_log,
+                            method,
+                            fb_headers,
+                            extensions,
+                            fb_wire,
+                            request_is_streaming,
+                            preserve_exact_header_case,
+                            request_deadline,
+                        )
+                        .await
+                    {
+                        Ok(fb_resp) => {
+                            if fb_resp.status().is_success() {
+                                // 偶发断连仅触发有限冷却，绝不永久判定不支持
+                                opt.capabilities.mark_auto_cooldown(
+                                    Some(db_for_caps),
+                                    &inc_scope_key,
+                                    super::traffic_optimizer::CapabilityKind::IncrementalContext,
+                                    None,
+                                    &first_summary,
+                                    None,
+                                );
+                            }
+                            fb_resp
+                        }
+                        Err(fb_err) => {
+                            let fb_class = super::traffic_optimizer::classify_upstream_error(
+                                &fb_err,
+                                traffic_wire_encoding,
+                                false,
+                                false,
+                                None,
+                            );
+                            let fb_summary =
+                                super::traffic_optimizer::capabilities::sanitize_reason(
+                                    &fb_err.to_string(),
+                                );
+                            if let Ok(mut guard) = self.traffic_acc.lock() {
+                                if let Some(acc) = guard.as_mut() {
+                                    if let Some(slot) = current_attempt_slot {
+                                        acc.finish_attempt(
+                                            slot,
+                                            0,
+                                            0,
+                                            true,
+                                            fb_class.label(),
+                                            &fb_summary,
+                                        );
+                                    }
+                                }
+                            }
+                            let combined = if let Ok(mut bguard) = self.traffic_budget.lock() {
+                                if let Some(b) = bguard.as_mut() {
+                                    b.record_error("full_fallback", None, &fb_class, fb_summary);
+                                    b.combined_diagnostic_summary()
+                                } else {
+                                    String::new()
+                                }
+                            } else {
+                                String::new()
+                            };
+                            if !combined.is_empty() {
+                                return Err(ProxyError::ForwardFailed(combined));
+                            }
+                            return Err(fb_err);
+                        }
+                    }
+                } else {
+                    return Err(send_err);
+                }
+            }
+        };
+
+        // 统一精细错误分类与安全回退循环：
+        // - 401/403 走鉴权处理，429 遵循 Retry-After，413 严禁盲发更大正文；
+        // - 400/404/415/422 结合错误正文精确识别不支持的具体能力并持久化为 unsupported；
+        // - 500/502/503/504 在安全可重放且共享预算允许时回退一次，成功则写入有限冷却（绝不永久不支持）；
+        // - 若全量回退也失败，保留两次脱敏错误供诊断。
+        let mut had_fallback_failure_context = false;
+        if let Some(opt) = self.traffic_optimizer.as_ref() {
+            while !response.status().is_success() {
+                let status = response.status();
+                let status_u16 = status.as_u16();
+                let retry_after_hdr = response
+                    .headers()
+                    .get(http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+
+                // 401/403 鉴权/余额、429 限流、413 请求体过大均绝不触发更大正文或盲目兼容回退
+                if matches!(status_u16, 401 | 403 | 429 | 413) {
+                    if let Ok(mut guard) = self.traffic_acc.lock() {
+                        if let Some(acc) = guard.as_mut() {
+                            if let Some(slot) = current_attempt_slot {
+                                let label = match status_u16 {
+                                    401 | 403 => "auth_or_permission",
+                                    429 => "rate_limit",
+                                    _ => "payload_too_large",
+                                };
+                                acc.finish_attempt(
+                                    slot,
+                                    status_u16,
+                                    0,
+                                    false,
+                                    label,
+                                    &format!("HTTP {status_u16}"),
+                                );
+                            }
+                        }
+                    }
+                    break;
+                }
+
+                let has_fallback = (traffic_wire_encoding.is_some()
+                    && traffic_plain_bytes_for_fallback.is_some())
+                    || traffic_incremental_fallback.is_some()
+                    || traffic_files_fallback.is_some();
+                if !has_fallback {
+                    if had_fallback_failure_context {
+                        // 全量回退也失败：读取并保留第二次错误与第一次错误合并供诊断
+                        let err = upstream_error(response, request_deadline, &log_secrets).await?;
+                        let err_class = super::traffic_optimizer::classify_upstream_error(
+                            &err,
+                            traffic_wire_encoding,
+                            false,
+                            false,
+                            retry_after_hdr.as_deref(),
+                        );
+                        let summary = match &err {
+                            ProxyError::UpstreamError { status, body } => {
+                                super::traffic_optimizer::sanitize_error_summary(
+                                    *status,
+                                    body.as_deref().unwrap_or(""),
+                                )
+                            }
+                            other => super::traffic_optimizer::capabilities::sanitize_reason(
+                                &other.to_string(),
+                            ),
+                        };
+                        if let Ok(mut guard) = self.traffic_acc.lock() {
+                            if let Some(acc) = guard.as_mut() {
+                                if let Some(slot) = current_attempt_slot {
+                                    acc.finish_attempt(
+                                        slot,
+                                        status_u16,
+                                        0,
+                                        false,
+                                        err_class.label(),
+                                        &summary,
+                                    );
+                                }
+                            }
+                        }
+                        let combined = if let Ok(mut bguard) = self.traffic_budget.lock() {
+                            if let Some(b) = bguard.as_mut() {
+                                b.record_error("full_fallback", Some(status_u16), &err_class, summary);
+                                b.combined_diagnostic_summary()
+                            } else {
+                                String::new()
+                            }
+                        } else {
+                            String::new()
+                        };
+                        if !combined.is_empty() {
+                            return Err(ProxyError::UpstreamError {
+                                status: status_u16,
+                                body: Some(combined),
+                            });
+                        }
+                        return Err(err);
+                    }
+                    break;
+                }
+
+                let err = upstream_error(response, request_deadline, &log_secrets).await?;
+                let err_class = super::traffic_optimizer::classify_upstream_error(
+                    &err,
+                    traffic_wire_encoding,
+                    traffic_incremental_fallback.is_some(),
+                    traffic_files_fallback.is_some(),
+                    retry_after_hdr.as_deref(),
+                );
+                let err_summary = match &err {
+                    ProxyError::UpstreamError { status, body } => {
+                        super::traffic_optimizer::sanitize_error_summary(
+                            *status,
+                            body.as_deref().unwrap_or(""),
+                        )
+                    }
+                    other => {
+                        super::traffic_optimizer::capabilities::sanitize_reason(&other.to_string())
+                    }
+                };
+                if let Ok(mut guard) = self.traffic_acc.lock() {
+                    if let Some(acc) = guard.as_mut() {
+                        if let Some(slot) = current_attempt_slot {
+                            acc.finish_attempt(
+                                slot,
+                                status_u16,
+                                0,
+                                false,
+                                err_class.label(),
+                                &err_summary,
+                            );
+                        }
+                    }
+                }
+                if let Ok(mut bguard) = self.traffic_budget.lock() {
+                    if let Some(b) = bguard.as_mut() {
+                        let stage = if had_fallback_failure_context {
+                            "fallback_attempt"
+                        } else {
+                            "primary_attempt"
+                        };
+                        b.record_error(stage, Some(status_u16), &err_class, err_summary.clone());
+                    }
+                }
+
+                // 普通业务错误（400/404/422 且与增量/文件/编码无关）绝不盲目兼容回退
+                if matches!(
+                    err_class,
+                    super::traffic_optimizer::UpstreamErrorClass::ClientBusinessError { .. }
+                ) {
+                    return Err(err);
+                }
+
+                // 回退 1：明确判定请求体 Content-Encoding 不支持 -> 持久化 unsupported 并明文重试
+                if let super::traffic_optimizer::UpstreamErrorClass::CapabilityRejected {
+                    capability:
+                        cap @ (super::traffic_optimizer::CapabilityKind::Gzip
+                        | super::traffic_optimizer::CapabilityKind::Zstd),
+                    status: rej_status,
+                    ref reason,
+                } = err_class
+                {
+                    if let (Some(enc), Some(plain_bytes)) = (
+                        traffic_wire_encoding.take(),
+                        traffic_plain_bytes_for_fallback.take(),
+                    ) {
+                        if let Some(scope) = traffic_scope.as_ref() {
+                            opt.capabilities.mark_auto_unsupported(
+                                Some(db_for_caps),
+                                &scope.scope_key_for(cap),
+                                cap,
+                                Some(rej_status),
+                                reason,
+                            );
+                        }
+                        let plain_len = plain_bytes.len() as u64;
+                        let allowed = self
+                            .traffic_budget
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| {
+                                g.as_mut().map(|b| {
+                                    b.try_consume_replay(&err_class, current_wire_bytes, plain_len, true)
+                                })
+                            })
+                            .unwrap_or(Ok(()));
+                        if allowed.is_err() {
+                            return Err(err);
+                        }
+                        log::info!(
+                            "[Traffic] 上游 {} 明确不支持请求体 Content-Encoding: {enc}，已持久化并回退明文",
+                            provider.id
+                        );
+                        had_fallback_failure_context = true;
+                        current_wire_bytes = plain_len;
+                        if let Ok(mut guard) = self.traffic_acc.lock() {
+                            if let Some(acc) = guard.as_mut() {
+                                current_attempt_slot = Some(acc.record_wire_send_detailed(
+                                    &provider.id,
+                                    super::traffic_optimizer::AttemptKind::CompatFallback,
+                                    plain_len,
+                                    "identity",
+                                    false,
+                                ));
+                            }
+                        }
+                        response = self
+                            .send_upstream(
+                                &url,
+                                &target_for_log,
+                                method,
+                                headers_without_encoding.clone(),
+                                extensions,
+                                plain_bytes,
+                                request_is_streaming,
+                                preserve_exact_header_case,
+                                request_deadline,
+                            )
+                            .await?;
+                        continue;
+                    }
+                }
+
+                // 回退 2：增量上下文被明确拒绝或遭遇 5xx（如 Cloudflare 502 HTML）->
+                // 校验共享重试预算后保留 gzip 回退完整上下文 1 次；
+                // 400/404/422 明确拒绝记 unsupported；5xx 回退成功记有限 cooldown（绝不永久不支持）。
+                if matches!(
+                    err_class,
+                    super::traffic_optimizer::UpstreamErrorClass::CapabilityRejected {
+                        capability: super::traffic_optimizer::CapabilityKind::IncrementalContext,
+                        ..
+                    } | super::traffic_optimizer::UpstreamErrorClass::TransientGateway { .. }
+                ) {
+                    if let Some((fallback_body, inc_scope_key, chain_key)) =
+                        traffic_incremental_fallback.take()
+                    {
+                        let explicit_inc_reject = matches!(
+                            err_class,
+                            super::traffic_optimizer::UpstreamErrorClass::CapabilityRejected {
+                                capability:
+                                    super::traffic_optimizer::CapabilityKind::IncrementalContext,
+                                ..
+                            }
+                        );
+                        opt.incremental.invalidate_session_chain(&chain_key);
+                        traffic_pending_commit = None;
+                        traffic_inc_probe_lease = None;
+
+                        let fb_plain = serde_json::to_vec(&fallback_body).map_err(|e| {
+                            ProxyError::Internal(format!("Failed to serialize fallback body: {e}"))
+                        })?;
+                        let fb_plain_len = fb_plain.len() as u64;
+                        let policy = opt.config_snapshot().effective();
+                        let blocked = traffic_scope
+                            .as_ref()
+                            .map(|s| opt.capabilities.blocked_encodings(s))
+                            .unwrap_or_default();
+                        let mut fb_headers = headers_without_encoding.clone();
+                        let (fb_wire, fb_enc, fb_plain_opt) =
+                            match super::traffic_optimizer::choose_wire_encoding(
+                                policy.body_compression,
+                                fb_plain.len(),
+                                false,
+                                &blocked,
+                            ) {
+                                Some(enc) => match super::traffic_optimizer::compress_request_body(
+                                    &fb_plain, enc,
+                                ) {
+                                    Ok(Some(comp)) => {
+                                        if let Ok(v) = http::HeaderValue::from_str(enc) {
+                                            fb_headers.insert(http::header::CONTENT_ENCODING, v);
+                                        }
+                                        (comp, enc, Some(fb_plain))
+                                    }
+                                    _ => (fb_plain, "identity", None),
+                                },
+                                None => (fb_plain, "identity", None),
+                            };
+                        let fb_wire_len = fb_wire.len() as u64;
+                        let allowed = self
+                            .traffic_budget
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| {
+                                g.as_mut().map(|b| {
+                                    b.try_consume_replay(
+                                        &err_class,
+                                        current_wire_bytes,
+                                        fb_wire_len,
+                                        true,
+                                    )
+                                })
+                            })
+                            .unwrap_or(Ok(()));
+
+                        if let Err(denial) = allowed {
+                            if explicit_inc_reject {
+                                opt.capabilities.mark_auto_unsupported(
+                                    Some(db_for_caps),
+                                    &inc_scope_key,
+                                    super::traffic_optimizer::CapabilityKind::IncrementalContext,
+                                    Some(status_u16),
+                                    &err_summary,
+                                );
+                            }
+                            log::warn!(
+                                "[Traffic] 增量回退全量被预算拦截（reason={}, planned={}B）",
+                                denial.as_str(),
+                                fb_wire_len
+                            );
+                            return Err(err);
+                        }
+
+                        log::info!(
+                            "[Traffic] 上游 {} 增量上下文返回 HTTP {}，保留 {} 回退完整上下文发送",
+                            provider.id,
+                            status_u16,
+                            fb_enc
+                        );
+                        had_fallback_failure_context = true;
+                        traffic_plain_bytes_for_fallback = fb_plain_opt;
+                        traffic_wire_encoding = (fb_enc != "identity").then_some(fb_enc);
+                        current_wire_bytes = fb_wire_len;
+                        if let Ok(mut guard) = self.traffic_acc.lock() {
+                            if let Some(acc) = guard.as_mut() {
+                                acc.incremental_used = false;
+                                acc.optimized_request_bytes = fb_plain_len;
+                                current_attempt_slot = Some(acc.record_wire_send_detailed(
+                                    &provider.id,
+                                    super::traffic_optimizer::AttemptKind::CompatFallback,
+                                    fb_wire_len,
+                                    fb_enc,
+                                    false,
+                                ));
+                            }
+                        }
+                        response = self
+                            .send_upstream(
+                                &url,
+                                &target_for_log,
+                                method,
+                                fb_headers,
+                                extensions,
+                                fb_wire,
+                                request_is_streaming,
+                                preserve_exact_header_case,
+                                request_deadline,
+                            )
+                            .await?;
+                        if explicit_inc_reject {
+                            opt.capabilities.mark_auto_unsupported(
+                                Some(db_for_caps),
+                                &inc_scope_key,
+                                super::traffic_optimizer::CapabilityKind::IncrementalContext,
+                                Some(status_u16),
+                                &err_summary,
+                            );
+                        } else if response.status().is_success() {
+                            // 偶发 502/5xx 触发有限冷却（持久化 SQLite，重启仍尊重），绝不永久判定不支持
+                            opt.capabilities.mark_auto_cooldown(
+                                Some(db_for_caps),
+                                &inc_scope_key,
+                                super::traffic_optimizer::CapabilityKind::IncrementalContext,
+                                Some(status_u16),
+                                &err_summary,
+                                None,
+                            );
+                        }
+                        continue;
+                    }
+                }
+
+                // 回退 3：file_id 过期/被拒或遭遇 5xx -> 立即失效本地 file_id 缓存并恢复内联原图重试 1 次
+                if matches!(
+                    err_class,
+                    super::traffic_optimizer::UpstreamErrorClass::CapabilityRejected {
+                        capability: super::traffic_optimizer::CapabilityKind::FilesApi,
+                        ..
+                    } | super::traffic_optimizer::UpstreamErrorClass::TransientGateway { .. }
+                ) {
+                    if let Some((fallback_body, files_scope_key, used_keys)) =
+                        traffic_files_fallback.take()
+                    {
+                        let explicit_file_reject = matches!(
+                            err_class,
+                            super::traffic_optimizer::UpstreamErrorClass::CapabilityRejected {
+                                capability: super::traffic_optimizer::CapabilityKind::FilesApi,
+                                ..
+                            }
+                        );
+                        // 区分“单文件过期/丢失”（失效本地缓存，恢复内联原图，不永久封禁端点）与“端点不支持 file_id”
+                        let lower_err = err_summary.to_ascii_lowercase();
+                        let looks_like_expired_file = lower_err.contains("expired")
+                            || lower_err.contains("no such file")
+                            || lower_err.contains("file not found");
+
+                        opt.incremental.remove_cached_file_ids(&used_keys);
+                        traffic_files_probe_lease = None;
+
+                        let fb_plain = serde_json::to_vec(&fallback_body).map_err(|e| {
+                            ProxyError::Internal(format!(
+                                "Failed to serialize files fallback body: {e}"
+                            ))
+                        })?;
+                        let fb_plain_len = fb_plain.len() as u64;
+                        let policy = opt.config_snapshot().effective();
+                        let blocked = traffic_scope
+                            .as_ref()
+                            .map(|s| opt.capabilities.blocked_encodings(s))
+                            .unwrap_or_default();
+                        let mut fb_headers = headers_without_encoding.clone();
+                        let (fb_wire, fb_enc, fb_plain_opt) =
+                            match super::traffic_optimizer::choose_wire_encoding(
+                                policy.body_compression,
+                                fb_plain.len(),
+                                false,
+                                &blocked,
+                            ) {
+                                Some(enc) => match super::traffic_optimizer::compress_request_body(
+                                    &fb_plain, enc,
+                                ) {
+                                    Ok(Some(comp)) => {
+                                        if let Ok(v) = http::HeaderValue::from_str(enc) {
+                                            fb_headers.insert(http::header::CONTENT_ENCODING, v);
+                                        }
+                                        (comp, enc, Some(fb_plain))
+                                    }
+                                    _ => (fb_plain, "identity", None),
+                                },
+                                None => (fb_plain, "identity", None),
+                            };
+                        let fb_wire_len = fb_wire.len() as u64;
+                        let allowed = self
+                            .traffic_budget
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| {
+                                g.as_mut().map(|b| {
+                                    b.try_consume_replay(
+                                        &err_class,
+                                        current_wire_bytes,
+                                        fb_wire_len,
+                                        true,
+                                    )
+                                })
+                            })
+                            .unwrap_or(Ok(()));
+                        if allowed.is_err() {
+                            return Err(err);
+                        }
+
+                        log::info!(
+                            "[Traffic] 上游 {} file_id 引用失败（HTTP {}），恢复内联原图发送",
+                            provider.id,
+                            status_u16
+                        );
+                        had_fallback_failure_context = true;
+                        traffic_plain_bytes_for_fallback = fb_plain_opt;
+                        traffic_wire_encoding = (fb_enc != "identity").then_some(fb_enc);
+                        current_wire_bytes = fb_wire_len;
+                        if let Ok(mut guard) = self.traffic_acc.lock() {
+                            if let Some(acc) = guard.as_mut() {
+                                acc.files_api_used = false;
+                                acc.optimized_request_bytes = fb_plain_len;
+                                current_attempt_slot = Some(acc.record_wire_send_detailed(
+                                    &provider.id,
+                                    super::traffic_optimizer::AttemptKind::CompatFallback,
+                                    fb_wire_len,
+                                    fb_enc,
+                                    false,
+                                ));
+                            }
+                        }
+                        response = self
+                            .send_upstream(
+                                &url,
+                                &target_for_log,
+                                method,
+                                fb_headers,
+                                extensions,
+                                fb_wire,
+                                request_is_streaming,
+                                preserve_exact_header_case,
+                                request_deadline,
+                            )
+                            .await?;
+                        if explicit_file_reject && !looks_like_expired_file {
+                            opt.capabilities.mark_auto_unsupported(
+                                Some(db_for_caps),
+                                &files_scope_key,
+                                super::traffic_optimizer::CapabilityKind::FilesApi,
+                                Some(status_u16),
+                                &err_summary,
+                            );
+                        } else if !explicit_file_reject && response.status().is_success() {
+                            opt.capabilities.mark_auto_cooldown(
+                                Some(db_for_caps),
+                                &files_scope_key,
+                                super::traffic_optimizer::CapabilityKind::FilesApi,
+                                Some(status_u16),
+                                &err_summary,
+                                None,
+                            );
+                        }
+                        continue;
+                    }
+                }
+
+                // 回退 4（兜底因果探测）：上游对 gzip/zstd 压缩体返回非标准 500/502 时，
+                // 在预算内尝试明文 1 次；若明文成功，写入有限冷却（非永久封禁）。
+                if matches!(
+                    err_class,
+                    super::traffic_optimizer::UpstreamErrorClass::TransientGateway {
+                        status: 500 | 502,
+                        ..
+                    }
+                ) {
+                    if let (Some(enc), Some(plain_bytes)) = (
+                        traffic_wire_encoding.take(),
+                        traffic_plain_bytes_for_fallback.take(),
+                    ) {
+                        let plain_len = plain_bytes.len() as u64;
+                        let allowed = self
+                            .traffic_budget
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| {
+                                g.as_mut().map(|b| {
+                                    b.try_consume_replay(
+                                        &err_class,
+                                        current_wire_bytes,
+                                        plain_len,
+                                        true,
+                                    )
+                                })
+                            })
+                            .unwrap_or(Ok(()));
+                        if allowed.is_err() {
+                            return Err(err);
+                        }
+                        had_fallback_failure_context = true;
+                        current_wire_bytes = plain_len;
+                        if let Ok(mut guard) = self.traffic_acc.lock() {
+                            if let Some(acc) = guard.as_mut() {
+                                current_attempt_slot = Some(acc.record_wire_send_detailed(
+                                    &provider.id,
+                                    super::traffic_optimizer::AttemptKind::CompatFallback,
+                                    plain_len,
+                                    "identity",
+                                    false,
+                                ));
+                            }
+                        }
+                        response = self
+                            .send_upstream(
+                                &url,
+                                &target_for_log,
+                                method,
+                                headers_without_encoding.clone(),
+                                extensions,
+                                plain_bytes,
+                                request_is_streaming,
+                                preserve_exact_header_case,
+                                request_deadline,
+                            )
+                            .await?;
+                        if response.status().is_success() {
+                            if let Some(scope) = traffic_scope.as_ref() {
+                                let cap = if enc == "zstd" {
+                                    super::traffic_optimizer::CapabilityKind::Zstd
+                                } else {
+                                    super::traffic_optimizer::CapabilityKind::Gzip
+                                };
+                                opt.capabilities.mark_auto_cooldown(
+                                    Some(db_for_caps),
+                                    &scope.scope_key_for(cap),
+                                    cap,
+                                    Some(status_u16),
+                                    &err_summary,
+                                    None,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                }
+
+                if had_fallback_failure_context {
+                    let combined = self
+                        .traffic_budget
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|b| b.combined_diagnostic_summary()))
+                        .unwrap_or_default();
+                    if !combined.is_empty() {
+                        return Err(ProxyError::UpstreamError {
+                            status: status_u16,
+                            body: Some(combined),
+                        });
+                    }
+                }
+                return Err(err);
+            }
+
+            // 收到 2xx 成功后，将本次持有探测租约的能力持久化确认为 Supported，并释放单飞租约
+            if response.status().is_success() {
+                if let Some(scope) = traffic_scope.as_ref() {
+                    if traffic_inc_probe_lease.take().is_some() {
+                        opt.capabilities.mark_auto_supported(
+                            Some(db_for_caps),
+                            &scope.scope_key_for(
+                                super::traffic_optimizer::CapabilityKind::IncrementalContext,
+                            ),
+                            super::traffic_optimizer::CapabilityKind::IncrementalContext,
+                            "HTTP 2xx",
+                        );
+                    }
+                    if traffic_files_probe_lease.take().is_some() {
+                        opt.capabilities.mark_auto_supported(
+                            Some(db_for_caps),
+                            &scope.scope_key_for(super::traffic_optimizer::CapabilityKind::FilesApi),
+                            super::traffic_optimizer::CapabilityKind::FilesApi,
+                            "HTTP 2xx",
+                        );
+                    }
+                    if traffic_enc_probe_lease.take().is_some() {
+                        if let Some(enc) = traffic_wire_encoding {
+                            let cap = if enc == "zstd" {
+                                super::traffic_optimizer::CapabilityKind::Zstd
+                            } else {
+                                super::traffic_optimizer::CapabilityKind::Gzip
+                            };
+                            opt.capabilities.mark_auto_supported(
+                                Some(db_for_caps),
+                                &scope.scope_key_for(cap),
+                                cap,
+                                "HTTP 2xx",
+                            );
+                        }
+                    }
+                }
+                if let Ok(mut bguard) = self.traffic_budget.lock() {
+                    if let Some(b) = bguard.as_mut() {
+                        b.output_started = true;
+                        if !b.errors.is_empty() {
+                            if let Ok(mut guard) = self.traffic_acc.lock() {
+                                if let Some(acc) = guard.as_mut() {
+                                    acc.diagnostic_errors = b.errors.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // Official responses (errors included) carry the account's usage headers;
         // they feed the next request's quota check without an extra lookup.
@@ -2907,8 +4389,30 @@ impl RequestForwarder {
                     }));
                 }
             }
+            if let Some(opt) = &self.traffic_optimizer {
+                if let Some(acc) = self.traffic_acc.lock().ok().and_then(|mut g| g.take()) {
+                    response = super::traffic_optimizer::attach_response_observer(
+                        response,
+                        opt.clone(),
+                        Arc::new(self.router.database().clone()),
+                        self.app_handle.clone(),
+                        acc,
+                        traffic_pending_commit,
+                    );
+                }
+            }
             Ok((response, resolved_claude_api_format, outbound_model))
         } else {
+            if status == http::StatusCode::TOO_MANY_REQUESTS {
+                let retry_hdr = response
+                    .headers()
+                    .get(http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok());
+                let parsed = super::traffic_optimizer::parse_retry_after_header(retry_hdr);
+                if let Ok(mut slot) = self.last_retry_after.lock() {
+                    *slot = parsed;
+                }
+            }
             Err(upstream_error(response, request_deadline, &log_secrets).await?)
         }
     }
@@ -2982,6 +4486,35 @@ impl RequestForwarder {
             _ => ErrorCategory::NonRetryable,
         }
     }
+}
+
+/// 粗略统计请求体中的内联图片块数量（有上限），仅用于为显式授权 Files API 的单次请求预留合理的文件上传预算名额。
+fn count_inline_images_capped(body: &Value, cap: usize) -> usize {
+    let mut count = 0usize;
+    let Some(items) = body.get("input").and_then(Value::as_array) else {
+        return 0;
+    };
+    for item in items {
+        for field in ["content", "output"] {
+            let Some(blocks) = item.get(field).and_then(Value::as_array) else {
+                continue;
+            };
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) == Some("input_image")
+                    && block
+                        .get("image_url")
+                        .and_then(Value::as_str)
+                        .is_some_and(|u| u.starts_with("data:image/"))
+                {
+                    count += 1;
+                    if count >= cap {
+                        return cap;
+                    }
+                }
+            }
+        }
+    }
+    count
 }
 
 /// 检测 Provider 是否为 Bedrock（通过 CLAUDE_CODE_USE_BEDROCK 环境变量判断）

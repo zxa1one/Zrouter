@@ -2576,6 +2576,8 @@ dependencies = [
  "num-traits",
  "png 0.18.1",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -8201,7 +8203,7 @@ dependencies = [
 
 [[package]]
 name = "zrouter"
-version = "1.2.0"
+version = "3.0.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -8227,6 +8229,7 @@ dependencies = [
  "hyper",
  "hyper-rustls",
  "hyper-util",
+ "image",
  "indexmap 2.13.0",
  "json-five",
  "json5",

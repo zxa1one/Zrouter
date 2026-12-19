@@ -855,6 +855,7 @@ pub(super) fn traffic(db: &Database) -> Result<Traffic, crate::AppError> {
 
 pub(super) fn init(db: &Database) -> Result<(), String> {
     super::budget::init(db)?;
+    super::traffic::init(db)?;
     super::diagnostics::configure(
         db.get_setting("zrouter.capture_limit")?
             .and_then(|s| s.parse().ok())

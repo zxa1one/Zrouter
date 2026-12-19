@@ -28,23 +28,41 @@ jobs:
         with:
           node-version: '24'
           cache: npm
+      - name: Verify version sync and private asset guard
+        run: node scripts/check-version-sync.cjs
       - name: Install dependencies
         run: |
           rustup show
           npm ci
-      - name: Test route engine and model authenticity
+      - name: Test route desktop, model authenticity, and traffic optimizer
         working-directory: src-tauri
         run: |
           $env:CC_SWITCH_TEST_HOME = Join-Path $env:RUNNER_TEMP 'zrouter-test-home'
           New-Item -Force -ItemType Directory $env:CC_SWITCH_TEST_HOME | Out-Null
-          cargo test --locked --features test-hooks --lib route_desktop:: -- --test-threads=1
+          cargo test --locked --features test-hooks --lib -- route_desktop:: traffic_optimizer:: --test-threads=1
       - name: Build Windows installer
         run: npm run build:release:windows -- --ci -- --locked
       - name: Install and start Zrouter in an isolated profile
         run: pwsh -File tests/verify-windows.ps1
+      - name: Stage release installer and SHA-256 checksum
+        shell: pwsh
+        run: |
+          $ver = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $nsisDir = "src-tauri/target/release/bundle/nsis"
+          $srcExe = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $srcExe) { throw "未找到 NSIS 安装包" }
+          $outDir = "dist-windows"
+          New-Item -Force -ItemType Directory $outDir | Out-Null
+          $targetName = "Zrouter-$ver-windows-x64-setup.exe"
+          Copy-Item $srcExe.FullName (Join-Path $outDir $targetName)
+          $hash = (Get-FileHash -Algorithm SHA256 (Join-Path $outDir $targetName)).Hash.ToLowerInvariant()
+          "$hash  $targetName" | Out-File -Encoding ascii (Join-Path $outDir "SHA256SUMS-windows.txt")
+          Get-Content (Join-Path $outDir "SHA256SUMS-windows.txt")
       - name: Upload installer
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Zrouter-windows-x64
-          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          path: |
+            dist-windows/Zrouter-*-windows-x64-setup.exe
+            dist-windows/SHA256SUMS-windows.txt
           if-no-files-found: error

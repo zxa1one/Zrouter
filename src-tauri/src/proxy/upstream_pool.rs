@@ -266,6 +266,24 @@ impl UpstreamPool {
         });
     }
 
+    /// 主动清空全部空闲连接（用于检测到本机网络接口切换或连续建连故障后丢弃陈旧套接字）。
+    pub(crate) fn clear_idle(&self) {
+        let evicted: Vec<IdleEntry> = {
+            let mut pool = self.lock();
+            let mut drained = Vec::new();
+            for (_, mut queue) in pool.by_key.drain() {
+                while let Some(entry) = queue.pop_front() {
+                    drained.push(entry);
+                }
+            }
+            pool.total = 0;
+            drained
+        };
+        for entry in evicted {
+            close_stream(entry.stream);
+        }
+    }
+
     /// How many idle connections are kept for `key`.
     #[cfg(test)]
     pub(crate) fn idle_count(&self, key: &PoolKey) -> usize {
@@ -357,8 +375,10 @@ impl AsyncWrite for ProxySocket {
     ) -> Poll<std::io::Result<usize>> {
         let socket = self.get_mut();
         let result = Pin::new(&mut socket.tcp).poll_write(cx, buf);
-        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
-            socket.wrote_bytes = true;
+        if let Poll::Ready(Ok(n)) = result {
+            if n > 0 {
+                socket.wrote_bytes = true;
+            }
         }
         result
     }
@@ -370,8 +390,10 @@ impl AsyncWrite for ProxySocket {
     ) -> Poll<std::io::Result<usize>> {
         let socket = self.get_mut();
         let result = Pin::new(&mut socket.tcp).poll_write_vectored(cx, bufs);
-        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
-            socket.wrote_bytes = true;
+        if let Poll::Ready(Ok(n)) = result {
+            if n > 0 {
+                socket.wrote_bytes = true;
+            }
         }
         result
     }
@@ -498,23 +520,82 @@ pub(crate) struct RawWriteError {
     pub(crate) wrote_bytes: bool,
 }
 
+/// 原始明文 HTTP 写入期间的实时共享进度（仅统计明文 HTTP 正文，绝不含 TLS 密文与 record 头开销）。
+pub(crate) struct RawWriteProgress {
+    pub(crate) header_len: u64,
+    pub(crate) body_len: u64,
+    pub(crate) body_written: Arc<AtomicU64>,
+    pub(crate) pre_send: Arc<AtomicBool>,
+}
+
 /// Write the original request bytes. If writing fails, drop the socket without
 /// flushing buffered TLS records or returning the socket to the pool.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn write_raw_request(
     pool: &UpstreamPool,
     key: &PoolKey,
     request: &RawRequest<'_>,
-    mut stream: PooledStream,
+    stream: PooledStream,
 ) -> Result<PooledIo, RawWriteError> {
-    stream.socket_mut().wrote_bytes = false;
-    let failure = match stream.write_all(request.bytes).await {
-        Err(error) => Some(("Write", error)),
-        Ok(()) => stream.flush().await.err().map(|error| ("Flush", error)),
-    };
+    write_raw_request_tracked(pool, key, request, stream, None).await
+}
+
+/// 按 16 KiB 分块在明文 HTTP 层写入原始请求，并在每次成功写入后实时同步更新共享正文进度，
+/// 确保异步取消（Drop）或外层超时中断时已交付的明文正文字节绝不丢失，也不把 TLS 密文开销误算作正文。
+pub(crate) async fn write_raw_request_tracked(
+    pool: &UpstreamPool,
+    key: &PoolKey,
+    request: &RawRequest<'_>,
+    mut stream: PooledStream,
+    progress: Option<&RawWriteProgress>,
+) -> Result<PooledIo, RawWriteError> {
+    const RAW_WRITE_CHUNK_BYTES: usize = 16 * 1024;
+    {
+        let sock = stream.socket_mut();
+        sock.wrote_bytes = false;
+    }
+    let mut plain_written: usize = 0;
+    let total = request.bytes.len();
+    let mut failure: Option<(&'static str, std::io::Error)> = None;
+    while plain_written < total {
+        let end = (plain_written + RAW_WRITE_CHUNK_BYTES).min(total);
+        match stream.write(&request.bytes[plain_written..end]).await {
+            Ok(0) => {
+                failure = Some((
+                    "Write",
+                    std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "failed to write whole buffer",
+                    ),
+                ));
+                break;
+            }
+            Ok(n) => {
+                plain_written = plain_written.saturating_add(n);
+                if let Some(p) = progress {
+                    p.pre_send.store(false, Ordering::Relaxed);
+                    let body_done = (plain_written as u64)
+                        .saturating_sub(p.header_len)
+                        .min(p.body_len);
+                    p.body_written.store(body_done, Ordering::Relaxed);
+                }
+            }
+            Err(error) => {
+                failure = Some(("Write", error));
+                break;
+            }
+        }
+    }
+    if failure.is_none() {
+        if let Err(error) = stream.flush().await {
+            failure = Some(("Flush", error));
+        }
+    }
     if let Some((stage, error)) = failure {
+        let sock = stream.socket_mut();
         return Err(RawWriteError {
             error: ProxyError::ForwardFailed(format!("{stage} failed: {error}")),
-            wrote_bytes: stream.socket_mut().wrote_bytes,
+            wrote_bytes: sock.wrote_bytes || plain_written > 0,
         });
     }
 
@@ -1371,7 +1452,7 @@ rERy1qBgzxDHJUp8Oh0mQQYVrzywIgW7iWdgm6KwN4XzvWVIsH2d5TH1
 -----END PRIVATE KEY-----
 ";
 
-    fn tls_server_config() -> Arc<rustls::ServerConfig> {
+    pub(crate) fn tls_server_config() -> Arc<rustls::ServerConfig> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let cert = CertificateDer::from_pem_slice(TLS_TEST_CERT_PEM.as_bytes())
             .expect("test certificate parses");
@@ -1686,7 +1767,7 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(result, Err(RawWriteError { error: ProxyError::ForwardFailed(message), wrote_bytes: false }) if message.starts_with("Write failed:"))
+            matches!(result, Err(RawWriteError { error: ProxyError::ForwardFailed(message), wrote_bytes: false, .. }) if message.starts_with("Write failed:"))
         );
         assert!(matches!(pool.take(&key), Taken::None));
     }

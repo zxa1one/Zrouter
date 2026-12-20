@@ -8203,7 +8203,7 @@ dependencies = [
 
 [[package]]
 name = "zrouter"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "aho-corasick",
  "anyhow",

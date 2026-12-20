@@ -597,7 +597,11 @@ pub fn derive_same_origin_files_api_url(responses_url: &str) -> Option<String> {
 
 #[derive(Debug, Clone)]
 pub struct FileUploadAudit {
+    pub prepared_bytes: u64,
     pub wire_bytes: u64,
+    pub upload_certainty: super::network_guard::UploadCertainty,
+    pub failure_stage: super::network_guard::FailureStage,
+    pub error_source: super::network_guard::ErrorSource,
     pub status_code: u16,
     pub is_estimated: bool,
     pub error_class: String,
@@ -695,9 +699,13 @@ pub async fn try_rewrite_responses_images_with_files_api(
             )
             .await
             {
-                Ok((file_id, status)) => {
+                Ok((file_id, status, delivered_bytes)) => {
                     outcome.uploads.push(FileUploadAudit {
-                        wire_bytes,
+                        prepared_bytes: wire_bytes,
+                        wire_bytes: delivered_bytes,
+                        upload_certainty: super::network_guard::UploadCertainty::Confirmed,
+                        failure_stage: super::network_guard::FailureStage::None,
+                        error_source: super::network_guard::ErrorSource::None,
                         status_code: status,
                         is_estimated: false,
                         error_class: String::new(),
@@ -706,23 +714,46 @@ pub async fn try_rewrite_responses_images_with_files_api(
                     store.put_cached_file_id(file_key.clone(), file_id.clone());
                     resolved.insert(sha, (file_key, file_id));
                 }
-                Err(FilesUploadError::Unsupported { status, reason }) => {
+                Err(FilesUploadError::Unsupported {
+                    status,
+                    reason,
+                    delivered_bytes,
+                }) => {
                     outcome.uploads.push(FileUploadAudit {
-                        wire_bytes,
+                        prepared_bytes: wire_bytes,
+                        wire_bytes: delivered_bytes,
+                        upload_certainty: if delivered_bytes == 0 {
+                            super::network_guard::UploadCertainty::Confirmed
+                        } else {
+                            super::network_guard::UploadCertainty::TransportDelivered
+                        },
+                        failure_stage: super::network_guard::FailureStage::UpstreamHttp,
+                        error_source: super::network_guard::ErrorSource::UpstreamHttp,
                         status_code: status,
-                        is_estimated: false,
+                        is_estimated: delivered_bytes > 0,
                         error_class: "capability_rejected".into(),
                         error_summary: reason.clone(),
                     });
                     outcome.unsupported_signal = Some((status, reason));
                     break;
                 }
-                Err(FilesUploadError::RedirectBlocked { status }) => {
+                Err(FilesUploadError::RedirectBlocked {
+                    status,
+                    delivered_bytes,
+                }) => {
                     // 上游试图跨源重定向时立即中止，防止凭据外泄
                     outcome.uploads.push(FileUploadAudit {
-                        wire_bytes,
+                        prepared_bytes: wire_bytes,
+                        wire_bytes: delivered_bytes,
+                        upload_certainty: if delivered_bytes == 0 {
+                            super::network_guard::UploadCertainty::Confirmed
+                        } else {
+                            super::network_guard::UploadCertainty::TransportDelivered
+                        },
+                        failure_stage: super::network_guard::FailureStage::UpstreamHttp,
+                        error_source: super::network_guard::ErrorSource::UpstreamHttp,
                         status_code: status,
-                        is_estimated: false,
+                        is_estimated: delivered_bytes > 0,
                         error_class: "redirect_blocked".into(),
                         error_summary: format!("HTTP {status} redirect blocked for credential safety"),
                     });
@@ -735,16 +766,34 @@ pub async fn try_rewrite_responses_images_with_files_api(
                 Err(FilesUploadError::Transient {
                     status,
                     reason,
-                    estimated,
+                    delivered_bytes,
+                    certainty,
+                    failure_stage,
+                    error_source,
+                    error_class,
+                    is_local_network_error,
                 }) => {
+                    let is_est = matches!(
+                        certainty,
+                        super::network_guard::UploadCertainty::TransportDelivered
+                            | super::network_guard::UploadCertainty::Estimated
+                            | super::network_guard::UploadCertainty::Unknown
+                    );
                     outcome.uploads.push(FileUploadAudit {
-                        wire_bytes,
+                        prepared_bytes: wire_bytes,
+                        wire_bytes: delivered_bytes,
+                        upload_certainty: certainty,
+                        failure_stage,
+                        error_source,
                         status_code: status.unwrap_or(0),
-                        is_estimated: estimated,
-                        error_class: "transient_gateway".into(),
+                        is_estimated: is_est,
+                        error_class,
                         error_summary: reason.clone(),
                     });
-                    outcome.transient_signal = Some((status, reason));
+                    // 本地网络建连失败绝不降级供应商 FilesApi 能力状态
+                    if !is_local_network_error {
+                        outcome.transient_signal = Some((status, reason));
+                    }
                     break;
                 }
             }
@@ -806,12 +855,24 @@ fn build_multipart_vision_body(mime: &str, raw_bytes: &[u8]) -> (String, Vec<u8>
 }
 
 enum FilesUploadError {
-    Unsupported { status: u16, reason: String },
-    RedirectBlocked { status: u16 },
+    Unsupported {
+        status: u16,
+        reason: String,
+        delivered_bytes: u64,
+    },
+    RedirectBlocked {
+        status: u16,
+        delivered_bytes: u64,
+    },
     Transient {
         status: Option<u16>,
         reason: String,
-        estimated: bool,
+        delivered_bytes: u64,
+        certainty: super::network_guard::UploadCertainty,
+        failure_stage: super::network_guard::FailureStage,
+        error_source: super::network_guard::ErrorSource,
+        error_class: String,
+        is_local_network_error: bool,
     },
 }
 
@@ -821,7 +882,21 @@ async fn upload_multipart_to_same_origin_files_api(
     auth_headers: &[(http::HeaderName, http::HeaderValue)],
     boundary: &str,
     multipart_body: Vec<u8>,
-) -> Result<(String, u16), FilesUploadError> {
+) -> Result<(String, u16, u64), FilesUploadError> {
+    use super::network_guard::{
+        build_counting_body, classify_reqwest_transport_failure, ErrorSource, FailureStage,
+        UploadCertainty,
+    };
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+
+    let started = Instant::now();
+    let prepared_len = multipart_body.len() as u64;
+    let delivered_counter = Arc::new(AtomicU64::new(0));
+    let counting_body = build_counting_body(bytes::Bytes::from(multipart_body), delivered_counter.clone());
+
     let mut req = client
         .post(files_url)
         .timeout(Duration::from_secs(20))
@@ -829,43 +904,76 @@ async fn upload_multipart_to_same_origin_files_api(
             http::header::CONTENT_TYPE,
             format!("multipart/form-data; boundary={boundary}"),
         )
-        .body(multipart_body);
+        .header(http::header::CONTENT_LENGTH, prepared_len.to_string())
+        .body(counting_body);
     for (k, v) in auth_headers {
         req = req.header(k, v);
     }
-    let resp = req.send().await.map_err(|e| FilesUploadError::Transient {
-        status: None,
-        reason: sanitize_reason(&e.to_string()),
-        estimated: true,
+    let resp = req.send().await.map_err(|e| {
+        let streamed = delivered_counter.load(Ordering::Relaxed);
+        let elapsed = started.elapsed().as_millis() as u64;
+        let (class, tel) = classify_reqwest_transport_failure(&e, prepared_len, streamed, elapsed);
+        FilesUploadError::Transient {
+            status: None,
+            reason: sanitize_reason(&class.format_diagnostic_summary(tel.delivered_body_bytes, None)),
+            delivered_bytes: tel.delivered_body_bytes,
+            certainty: tel.upload_certainty,
+            failure_stage: tel.failure_stage,
+            error_source: tel.error_source,
+            error_class: class.as_str().to_owned(),
+            is_local_network_error: tel.is_local_network_error,
+        }
     })?;
+    let delivered = delivered_counter.load(Ordering::Relaxed).min(prepared_len);
     let status = resp.status().as_u16();
     if (300..400).contains(&status) {
-        return Err(FilesUploadError::RedirectBlocked { status });
+        return Err(FilesUploadError::RedirectBlocked {
+            status,
+            delivered_bytes: delivered,
+        });
     }
     if matches!(status, 400 | 404 | 405 | 415 | 422 | 501) {
         return Err(FilesUploadError::Unsupported {
             status,
             reason: format!("HTTP {status} /files unsupported"),
+            delivered_bytes: delivered,
         });
     }
     if matches!(status, 401 | 403 | 429) || !(200..300).contains(&status) {
         return Err(FilesUploadError::Transient {
             status: Some(status),
             reason: format!("HTTP {status} /files error"),
-            estimated: false,
+            delivered_bytes: delivered,
+            certainty: if delivered == 0 {
+                UploadCertainty::Confirmed
+            } else {
+                UploadCertainty::TransportDelivered
+            },
+            failure_stage: FailureStage::UpstreamHttp,
+            error_source: ErrorSource::UpstreamHttp,
+            error_class: if matches!(status, 401 | 403) {
+                "upstream_auth_failed".into()
+            } else if status == 429 {
+                "upstream_rate_limited".into()
+            } else {
+                "upstream_http_5xx".into()
+            },
+            is_local_network_error: false,
         });
     }
     let json: Value = resp.json().await.map_err(|_| FilesUploadError::Unsupported {
         status,
         reason: "invalid /files JSON response".into(),
+        delivered_bytes: prepared_len,
     })?;
     json.get("id")
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
-        .map(|id| (id.to_owned(), status))
+        .map(|id| (id.to_owned(), status, prepared_len))
         .ok_or_else(|| FilesUploadError::Unsupported {
             status,
             reason: "missing id in /files response".into(),
+            delivered_bytes: prepared_len,
         })
 }
 

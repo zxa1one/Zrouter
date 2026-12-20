@@ -25,6 +25,9 @@ pub enum UpstreamErrorClass {
     },
     /// 其它 4xx 普通业务错误：不触发盲目兼容回退
     ClientBusinessError { status: u16, reason: String },
+    /// HTTP 400 且正文明确标注 `code: "upstream_error"`（状态码与错误正文语义不一致，非客户端参数错）：
+    /// 保留 NonRetryable，不自动盲目重试、不降级压缩能力、不永久熔断，提示用户可手动重试或切线
+    UpstreamProcessingError400 { status: u16, reason: String },
     /// 500 / 502 / 503 / 504 上游网关/服务异常：仅允许有限冷却与至多一次安全回退
     TransientGateway { status: u16, reason: String },
     /// 连接断开/重置（未收到完整响应头，需结合重放安全判定）
@@ -43,6 +46,7 @@ impl UpstreamErrorClass {
             Self::PayloadTooLarge => "payload_too_large",
             Self::CapabilityRejected { .. } => "capability_rejected",
             Self::ClientBusinessError { .. } => "client_business_error",
+            Self::UpstreamProcessingError400 { .. } => "upstream_processing_400",
             Self::TransientGateway { .. } => "transient_gateway",
             Self::ConnectionDropped { .. } => "connection_dropped",
             Self::Timeout { .. } => "timeout",
@@ -108,6 +112,12 @@ pub fn classify_upstream_error(
                             reason: sanitize_error_summary(status, raw_body),
                         };
                     }
+                    if super::network_guard::is_upstream_processing_error_400(status, raw_body) {
+                        return UpstreamErrorClass::UpstreamProcessingError400 {
+                            status,
+                            reason: sanitize_error_summary(status, raw_body),
+                        };
+                    }
                     UpstreamErrorClass::ClientBusinessError {
                         status,
                         reason: sanitize_error_summary(status, raw_body),
@@ -158,10 +168,17 @@ pub fn classify_upstream_error(
                     reason: sanitize_reason(msg),
                 }
             } else {
-                // 连接被拒或建连失败在发送请求体之前发生，不模糊；写后断连（broken pipe / reset / eof）需谨慎
+                // 建连阶段（DNS / TCP / TLS / Connect）发生在发送请求体之前，无服务端副作用
                 let pre_send = lower.contains("connection refused")
                     || lower.contains("dns")
-                    || lower.contains("failed to connect");
+                    || lower.contains("failed to connect")
+                    || lower.contains("client error (connect)")
+                    || lower.contains("上游连接失败")
+                    || lower.contains("tls")
+                    || lower.contains("certificate")
+                    || lower.contains("handshake")
+                    || lower.contains("network is unreachable")
+                    || lower.contains("network is down");
                 UpstreamErrorClass::ConnectionDropped {
                     ambiguous: !pre_send,
                     reason: sanitize_reason(msg),
@@ -205,6 +222,9 @@ pub fn sanitize_error_summary(status: u16, raw_body: &str) -> String {
         || lower.contains("decompress")
     {
         return format!("HTTP {status}: unsupported content-encoding");
+    }
+    if super::network_guard::is_upstream_processing_error_400(status, raw_body) {
+        return "HTTP 400: 上游处理失败（具体原因未知，可尝试手动重试或切换备用线路）".to_owned();
     }
     match status {
         400 => "HTTP 400: bad request".to_owned(),

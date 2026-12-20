@@ -1185,6 +1185,7 @@ pub(super) async fn z_export_csv(
         return Ok(None);
     };
     let path = path.into_path().map_err(|_| "无法读取选中的保存路径。")?;
-    crate::config::atomic_write_private(&path, content.as_bytes()).map_err(|e| e.to_string())?;
+    let safe_csv = crate::proxy::traffic_optimizer::privacy::sanitize_csv_export(&content);
+    crate::config::atomic_write_private(&path, safe_csv.as_bytes()).map_err(|e| e.to_string())?;
     Ok(Some(path.display().to_string()))
 }

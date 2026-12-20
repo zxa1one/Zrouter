@@ -793,32 +793,13 @@ pub fn short_sha256(bytes: &[u8], hex_len: usize) -> String {
     out[..hex_len.min(out.len())].to_owned()
 }
 
-/// 原因文案脱敏并截断，严禁落入凭据、提示词片段、完整 response/file ID、本地路径或大段 HTML。
+/// 原因文案脱敏并截断，严禁落入凭据、Cookie、OAuth、提示词片段、完整 response/file ID、本地路径或大段 HTML。
 pub fn sanitize_reason(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let single_line: String = trimmed
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(120)
-        .collect();
-    let lower = single_line.to_ascii_lowercase();
-    if lower.contains("bearer ")
-        || lower.contains("sk-")
-        || lower.contains("aiza")
-        || lower.contains("resp_")
-        || lower.contains("file-")
-        || lower.contains("/users/")
-        || lower.contains("/home/")
-        || lower.contains("c:\\")
-        || lower.contains("<!doctype")
-        || lower.contains("<html")
-    {
-        return "redacted_reason".to_owned();
-    }
-    single_line
+    super::privacy::sanitize_text_strict(trimmed, 160)
 }
 
 /// 掩码敏感标识符（如 response_id / file_id），仅用于运行日志排查，不输出完整 ID。

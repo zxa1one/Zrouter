@@ -34,7 +34,7 @@ function fixture() {
     calls.push([name,args]);
     switch (name) {
       case "z_desktop": return {
-        version:"3.0.0", clients, preferences:{ selected:{ claude:true }, retries:3, circuitFailures:3, circuitCooldown:180, probeInterval:30, failoverStatuses:[503,429], tray:true },
+        version:"3.0.1", clients, preferences:{ selected:{ claude:true }, retries:3, circuitFailures:3, circuitCooldown:180, probeInterval:30, failoverStatuses:[503,429], tray:true },
         probes: request ? {} : {"claude/main":{outcome:"failed", status:403, requestUrl:lines[0].endpoint + "/chat/completions", error:"Fixture: stream required"}},
         traffic: request ? {latest:metrics, lines:{"claude/main":{metrics, lastSuccessAt:new Date().toISOString()}}} : {lines:{}},
       };
@@ -75,12 +75,18 @@ function fixture() {
         range: args?.range || "today",
         appFilter: args?.app || "",
         summary: {
-          requests: 8, succeededRequests: 7, failedRequests: 1, cancelledRequests: 0,
-          legacyRowsWithoutAttempts: 0, estimatedRows: 0,
+          requests: 10, succeededRequests: 7, failedRequests: 3, cancelledRequests: 0,
+          legacyRowsWithoutAttempts: 0, legacyEstimatedFailedRows: 0, estimatedRows: 1,
+          unknownUploadRequests: 0,
+          networkConnectFailures: 1, preSendFailures: 1, midUploadFailures: 1,
+          upstreamHttpErrors: 1, localTransportErrors: 2, sseInterruptions: 0,
+          internalRetries: 1,
           rawUploadBytes: 484442112, successRawUploadBytes: 424148992,
-          optimizedUploadBytes: 38200000, wirePrimaryUploadBytes: 18400000,
+          optimizedUploadBytes: 38200000, preparedUploadBytes: 22970584,
+          wirePrimaryUploadBytes: 18400000,
           filesUploadBytes: 0, retryExtraBytes: 620000, retryCount: 1,
-          wireUploadBytes: 19020000, successUploadBytes: 18400000, failedUploadBytes: 620000,
+          wireUploadBytes: 19020000, confirmedUploadBytes: 18400000, estimatedUploadBytes: 620000,
+          successUploadBytes: 18400000, failedUploadBytes: 620000,
           wireDownloadBytes: 512000, wireTotalBytes: 19532000,
           estimatedTcpTlsTotalBytes: 20313280,
           netSavedBytes: 405748992, savedBytes: 405748992,
@@ -88,6 +94,7 @@ function fixture() {
           imageCount: 112, duplicateImageCount: 98, duplicateImageRatio: 87.5,
           rawImageBytes: 482344960, duplicateImageBytes: 422051840, optimizedImageBytes: 12000000,
           imageShareRatio: 99.6, incrementalRequests: 7, filesApiRequests: 0, cacheHits: 98,
+          accuracyNote: "建连或发前失败严格计 0 B；上传途中断流记录传输层已交付字节。",
         },
         topSpender: {
           session: { key: "s:demo01", label: "s:demo01", wireUploadBytes: 19020000, wireTotalBytes: 19532000 },
@@ -110,9 +117,13 @@ function fixture() {
         lastFallback: {
           providerName: lines[0].name, model: "gpt-5.3-codex",
           time: Math.floor(Date.now() / 1000) - 30,
-          firstError: "HTTP 502: bad gateway",
-          lastFallbackReason: "HTTP 502: bad gateway",
-          finalStatus: 200, finalOutcome: "succeeded", attemptCount: 2,
+          firstError: "连接建立失败（TLS 握手）",
+          lastFallbackReason: "连接建立失败（TLS 握手）",
+          finalStatus: 502, finalOutcome: "failed",
+          failureStage: "tls_handshake", failureStageLabel: "TLS 握手",
+          errorSource: "local_transport", errorClass: "tls_handshake_failed",
+          uploadCertainty: "confirmed", totalUploadBytes: 0, preparedUploadBytes: 3950584,
+          attemptCount: 1,
         },
         today: { wireUploadBytes: 19020000, wireDownloadBytes: 512000, wireTotalBytes: 19532000, netSavedBytes: 405748992, savedBytes: 405748992 },
         rankings: {
@@ -121,9 +132,13 @@ function fixture() {
           model: [{ key: "gpt-5.3-codex", label: "gpt-5.3-codex", requests: 8, rawUploadBytes: 484442112, wireUploadBytes: 19020000, wireDownloadBytes: 512000, wireTotalBytes: 19532000, netSavedBytes: 405748992, savedBytes: 405748992, rawImageBytes: 482344960, retryExtraBytes: 620000, failedUploadBytes: 620000 }],
           app: [{ key: "codex", label: "codex", requests: 8, rawUploadBytes: 484442112, wireUploadBytes: 19020000, wireDownloadBytes: 512000, wireTotalBytes: 19532000, netSavedBytes: 405748992, savedBytes: 405748992, rawImageBytes: 482344960, retryExtraBytes: 620000, failedUploadBytes: 620000 }],
         },
-        trend24h: Array.from({ length: 24 }, (_, i) => ({ bucket: String(i).padStart(2, "0") + ":00", label: String(i).padStart(2, "0") + ":00", requests: i === 23 ? 8 : 0, rawUploadBytes: i === 23 ? 484442112 : 0, wireUploadBytes: i === 23 ? 19020000 : 0, wireDownloadBytes: i === 23 ? 512000 : 0, netSavedBytes: i === 23 ? 405748992 : 0, savedBytes: i === 23 ? 405748992 : 0 })),
+        trend24h: Array.from({ length: 24 }, (_, i) => ({ bucket: String(i).padStart(2, "0") + ":00", label: String(i).padStart(2, "0") + ":00", windowLabel: String(i).padStart(2, "0") + ":00–" + String((i + 1) % 24).padStart(2, "0") + ":00", requests: i === 23 ? 8 : 0, failedRequests: i === 23 ? 2 : 0, rawUploadBytes: i === 23 ? 484442112 : 0, wireUploadBytes: i === 23 ? 19020000 : 0, wireDownloadBytes: i === 23 ? 512000 : 0, netSavedBytes: i === 23 ? 405748992 : 0, savedBytes: i === 23 ? 405748992 : 0 })),
+        trend24hMeta: { mode: "rolling_24h", bucketCount: 24, bucketSeconds: 3600, description: "完整滚动 24 小时（24 个连续 1 小时桶，覆盖最近 86,400 秒）" },
         trend7d: Array.from({ length: 7 }, (_, i) => ({ bucket: `12-1${i + 3}`, label: `12-1${i + 3}`, requests: i === 6 ? 8 : 0, rawUploadBytes: i === 6 ? 484442112 : 0, wireUploadBytes: i === 6 ? 19020000 : 0, wireDownloadBytes: i === 6 ? 512000 : 0, netSavedBytes: i === 6 ? 405748992 : 0, savedBytes: i === 6 ? 405748992 : 0 })),
-        recent: [{ time: Math.floor(Date.now() / 1000) - 8, app: "codex", providerName: lines[0].name, model: "gpt-5.3-codex", sessionId: "s:demo01", protocol: "openai_responses", status: 200, outcome: "succeeded", rawRequestBytes: 60293120, optimizedRequestBytes: 2450, wireRequestBytes: 1280, filesUploadBytes: 0, retryExtraBytes: 0, totalUploadBytes: 1280, retryCount: 0, responseBytes: 4200, imageCount: 14, duplicateImageCount: 14, rawImageBytes: 60200000, optimizedImageBytes: 0, optimizationMode: "smart", incrementalUsed: true, filesApiUsed: false, wireEncoding: "zstd", cacheHits: 14, netSavedBytes: 60291840, savedBytes: 60291840, latencyMs: 320, firstTokenMs: 110 }],
+        recent: [
+          { requestId: "req-ok-1", time: Math.floor(Date.now() / 1000) - 8, app: "codex", providerName: lines[0].name, model: "gpt-5.3-codex", sessionId: "sess:demo01", protocol: "openai_responses", status: 200, outcome: "succeeded", rawRequestBytes: 60293120, optimizedRequestBytes: 2450, preparedUploadBytes: 1280, wireRequestBytes: 1280, filesUploadBytes: 0, retryExtraBytes: 0, totalUploadBytes: 1280, uploadCertainty: "confirmed", retryCount: 0, responseBytes: 4200, imageCount: 14, duplicateImageCount: 14, rawImageBytes: 60200000, optimizedImageBytes: 0, optimizationMode: "smart", incrementalUsed: true, filesApiUsed: false, wireEncoding: "zstd", cacheHits: 14, netSavedBytes: 60291840, savedBytes: 60291840, latencyMs: 320, ttfbMs: 45, firstTokenMs: 110, attempts: [{ attemptIndex: 1, kind: "primary", status: 200, preparedUploadBytes: 1280, wireUploadBytes: 1280, uploadCertainty: "confirmed", failureStage: "", failureStageLabel: "", errorSource: "", errorSummary: "" }] },
+          { requestId: "req-connect-0b", time: Math.floor(Date.now() / 1000) - 30, app: "codex", providerName: lines[0].name, model: "gpt-5.3-codex", sessionId: "sess:demo01", protocol: "openai_responses", status: 502, outcome: "failed", rawRequestBytes: 5890000, optimizedRequestBytes: 5890000, preparedUploadBytes: 3950584, wireRequestBytes: 0, filesUploadBytes: 0, retryExtraBytes: 0, totalUploadBytes: 0, uploadCertainty: "confirmed", failureStage: "tls_handshake", failureStageLabel: "TLS 握手", errorSource: "local_transport", errorClass: "tls_handshake_failed", retryCount: 0, responseBytes: 0, imageCount: 2, duplicateImageCount: 2, rawImageBytes: 5800000, optimizedImageBytes: 5800000, optimizationMode: "smart", incrementalUsed: false, filesApiUsed: false, wireEncoding: "gzip", cacheHits: 2, netSavedBytes: 0, savedBytes: 0, latencyMs: 3200, ttfbMs: null, firstTokenMs: null, attempts: [{ attemptIndex: 1, kind: "primary", status: 0, preparedUploadBytes: 3950584, wireUploadBytes: 0, uploadCertainty: "confirmed", failureStage: "tls_handshake", failureStageLabel: "TLS 握手", errorSource: "local_transport", errorSummary: "连接建立失败（TLS 握手） | 请求体上传：0 B" }] },
+        ],
         cache: { imageEntries: 14, imageMemoryBytes: 16200000, imageLookups: 112, imageHits: 98, activeSessions: 1, cachedFiles: 0, incrementalHits: 7, filesApiHits: 0 },
         config: { mode: "smart", incrementalContext: true, filesApiUpload: false, remoteFilesUploadAuthorized: false, authorizedFileScopes: [], imageOptimization: true, allowResize: false, allowLossyCompression: false, jpegQuality: 85, maxImageEdge: 0, bodyCompression: "auto", largeRequestRetryGuard: true, maxRetryBudgetMb: 0, alerts: { enabled: true, singleRequestMb: 20, sessionMb: 500, hourlyMb: 1024, dailyMb: 5120 } },
         capabilities: [{ scopeKey: "main|https://fixture.invalid|/v1|acct01|openai_responses|gpt-5.3-codex", capability: "incremental_context", effectiveAllowed: false, manualOverride: null, autoState: { state: "cooldown", reason: "HTTP 502: bad gateway", statusCode: 502 }, cooldownRemainingSecs: 240 }],
@@ -176,24 +191,59 @@ function fixture() {
     } },
   };
 }
+const GLOBAL_TIMEOUT_MS = Number(process.env.ZROUTER_SMOKE_TIMEOUT_MS || 90000);
+const CDP_CMD_TIMEOUT_MS = 15000;
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Error(`${label} timed out after ${ms}ms`)), ms);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 async function cdp(url) {
   const socket = new WebSocket(url);
-  await once(socket, "open");
+  await withTimeout(once(socket, "open"), CDP_CMD_TIMEOUT_MS, "CDP WebSocket open");
   let id = 0;
   const pending = new Map();
   const errors = [];
+  const failAll = (reason) => {
+    for (const [reqId, [, reject, timer]] of pending.entries()) {
+      clearTimeout(timer);
+      reject(Error(reason));
+      pending.delete(reqId);
+    }
+  };
+  socket.addEventListener("close", () => failAll("CDP WebSocket closed unexpectedly"));
+  socket.addEventListener("error", () => failAll("CDP WebSocket transport error"));
   socket.addEventListener("message", (event) => {
     const data = JSON.parse(event.data);
     if (data.method === "Runtime.exceptionThrown") errors.push(data.params.exceptionDetails);
     if (!pending.has(data.id)) return;
-    const [resolve, reject] = pending.get(data.id);
+    const [resolve, reject, timer] = pending.get(data.id);
+    clearTimeout(timer);
     pending.delete(data.id);
     if (data.error) reject(Error(data.error.message));
     else resolve(data.result);
   });
   const send = (method, params={}) => new Promise((resolve,reject) => {
-    pending.set(++id,[resolve,reject]);
-    socket.send(JSON.stringify({id,method,params}));
+    const reqId = ++id;
+    const timer = setTimeout(() => {
+      if (pending.delete(reqId)) {
+        reject(Error(`CDP ${method} timed out after ${CDP_CMD_TIMEOUT_MS}ms`));
+      }
+    }, CDP_CMD_TIMEOUT_MS);
+    timer.unref?.();
+    pending.set(reqId,[resolve,reject,timer]);
+    try {
+      socket.send(JSON.stringify({id:reqId,method,params}));
+    } catch (err) {
+      clearTimeout(timer);
+      pending.delete(reqId);
+      reject(err);
+    }
   });
   const evalJS = async (expression) => {
     const out = await send("Runtime.evaluate",{expression,awaitPromise:true,returnByValue:true});
@@ -201,7 +251,15 @@ async function cdp(url) {
     return out.result.value;
   };
   await send("Runtime.enable");
-  return { send, evalJS, errors, close:()=>socket.close() };
+  return {
+    send,
+    evalJS,
+    errors,
+    close: () => {
+      failAll("CDP session closed");
+      try { socket.close(); } catch {}
+    },
+  };
 }
 async function until(check) {
   for (let i=0;i<60;i++) {
@@ -218,20 +276,63 @@ const server = http.createServer(async (req,res) => {
     res.end(data);
   } catch { res.writeHead(404).end(); }
 });
+async function terminateChrome(proc) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  const exited = once(proc, "exit").catch(() => {});
+  try { proc.kill("SIGTERM"); } catch {}
+  const settled = await Promise.race([
+    exited.then(() => true),
+    wait(3000).then(() => false),
+  ]);
+  if (!settled && proc.exitCode === null && proc.signalCode === null) {
+    try { proc.kill("SIGKILL"); } catch {}
+    await Promise.race([exited, wait(1500)]);
+  }
+}
 (async () => {
   const profile = await mkdtemp(path.join(tmpdir(),"zrouter-appearance-chrome-"));
   await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
   const browserProcess = spawn(chrome, ["--headless=new","--no-first-run","--disable-background-networking","--disable-renderer-backgrounding","--disable-background-timer-throttling","--remote-debugging-port=0",`--user-data-dir=${profile}`,"about:blank"], {stdio:"ignore"});
   const sessions = [];
+  let cleanedUp = false;
+  const cleanup = async () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    for (const session of sessions) {
+      try { session.close(); } catch {}
+    }
+    await terminateChrome(browserProcess);
+    try { server.closeAllConnections?.(); } catch {}
+    try { server.close(); } catch {}
+    await rm(profile,{recursive:true,force:true,maxRetries:5,retryDelay:100}).catch(()=>{});
+  };
+  const onSignal = (sig) => {
+    console.error(`Appearance smoke aborted by ${sig}`);
+    cleanup().finally(() => process.exit(1));
+  };
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+  const watchdog = setTimeout(() => {
+    console.error(`Appearance smoke timed out after ${GLOBAL_TIMEOUT_MS}ms; force-cleaning headless Chrome.`);
+    cleanup().finally(() => process.exit(1));
+  }, GLOBAL_TIMEOUT_MS);
+  watchdog.unref?.();
   let port;
   try {
     await until(async () => {
-      try { port = (await readFile(path.join(profile,"DevToolsActivePort"),"utf8")).split("\n")[0]; return true; }
+      if (browserProcess.exitCode !== null) {
+        throw Error(`Headless Chrome exited early with code ${browserProcess.exitCode}`);
+      }
+      try { port = (await readFile(path.join(profile,"DevToolsActivePort"),"utf8")).split("\n")[0]; return Boolean(port); }
       catch { return false; }
     });
     async function open(page,width,height) {
-      const target = await fetch(`http://127.0.0.1:${port}/json/new?about:blank`,{method:"PUT"}).then(r=>r.json());
+      const target = await withTimeout(
+        fetch(`http://127.0.0.1:${port}/json/new?about:blank`,{method:"PUT"}).then(r=>r.json()),
+        CDP_CMD_TIMEOUT_MS,
+        `CDP open ${page}`
+      );
       const browser = await cdp(target.webSocketDebuggerUrl);
       sessions.push(browser);
       await browser.send("Page.enable");
@@ -482,7 +583,11 @@ const server = http.createServer(async (req,res) => {
     await navigate("traffic");
     await wait(240);
     assert(await main.evalJS('document.documentElement.scrollWidth <= 880'), "traffic view must not overflow compact 880px width");
-    assert(await main.evalJS('document.querySelectorAll(".traffic-hero-card").length === 3 && document.querySelector(".traffic-page").textContent.includes("谁在耗流量") && document.querySelector(".traffic-page").textContent.includes("TCP/TLS 估算")'));
+    assert(await main.evalJS('document.querySelectorAll(".traffic-hero-card").length === 3 && document.querySelector(".traffic-page").textContent.includes("谁在耗流量") && document.querySelector(".traffic-page").textContent.includes("TCP/TLS 估算") && document.querySelector(".traffic-page").textContent.includes("实测上传") && document.querySelector(".traffic-page").textContent.includes("估算上传") && document.querySelector(".traffic-page").textContent.includes("未发出正文")'));
+    await main.evalJS('document.querySelector(".hero-diag-details summary").click()');
+    assert(await main.evalJS('document.querySelector(".hero-diag-details").open && document.querySelector(".hero-diag-details").textContent.includes("网络连接失败") && document.querySelector(".hero-diag-details").textContent.includes("上传断流")'));
+    await main.evalJS('document.querySelector("[data-traffic-row=\\"req-connect-0b\\"]").click()');
+    await until(() => main.evalJS('Boolean(document.querySelector(".traffic-detail-row")) && document.querySelector(".traffic-detail-row").textContent.includes("TLS 握手") && document.querySelector(".traffic-detail-row").textContent.includes("本地 502")'));
     await main.evalJS('document.querySelector("[data-traffic-range=\\"24h\\"]").click()');
     await until(() => main.evalJS('test.calls.some(([n,a]) => n === "z_traffic_stats" && a.range === "24h")'));
     await main.evalJS('document.querySelector("[data-traffic-action=preview-image]").click()');
@@ -530,11 +635,9 @@ const server = http.createServer(async (req,res) => {
     assert.deepEqual(menu.errors,[]);
     console.log("Appearance smoke passed: avatar icon, client selection persistence and fallback, drag regions, routing pages, six pages in both themes, reduced motion, menu sync, health, metrics and companion visibility.");
   } finally {
-    sessions.forEach(session=>session.close());
-    const done = once(browserProcess,"exit");
-    browserProcess.kill();
-    await done;
-    server.close();
-    await rm(profile,{recursive:true,force:true,maxRetries:5,retryDelay:100});
+    clearTimeout(watchdog);
+    process.removeListener("SIGINT", onSignal);
+    process.removeListener("SIGTERM", onSignal);
+    await cleanup();
   }
-})().catch(error=>{ console.error(error); server.close(); process.exitCode=1; });
+})().catch(error=>{ console.error(error); try { server.closeAllConnections?.(); server.close(); } catch {} process.exit(1); });

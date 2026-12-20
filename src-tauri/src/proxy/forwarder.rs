@@ -224,6 +224,8 @@ pub struct RequestForwarder {
     traffic_budget: std::sync::Mutex<Option<super::traffic_optimizer::RequestRetryBudget>>,
     /// 最近一次 429 上游响应头解析出的 `Retry-After` 等待时长（避免在错误传递中丢失）。
     last_retry_after: std::sync::Mutex<Option<std::time::Duration>>,
+    /// 最近一次本地传输/建连故障的网络保护器决策（用于故障转移阶段隔离本机断网与供应商自身故障）。
+    last_network_fault: std::sync::Mutex<Option<super::traffic_optimizer::network_guard::NetworkFaultDecision>>,
 }
 
 impl RequestForwarder {
@@ -396,6 +398,7 @@ impl RequestForwarder {
             traffic_acc: std::sync::Mutex::new(None),
             traffic_budget: std::sync::Mutex::new(None),
             last_retry_after: std::sync::Mutex::new(None),
+            last_network_fault: std::sync::Mutex::new(None),
         }
     }
 
@@ -405,6 +408,236 @@ impl RequestForwarder {
     ) -> Self {
         self.traffic_optimizer = Some(optimizer);
         self
+    }
+
+    /// 统一执行一次底层发送，并在发送返回后按真实阶段与传输层交付字节记入流量账本：
+    /// - 建连前失败（0 B 交付）严格记 0 B 请求体上传；
+    /// - 上传途中或完整交付后的网络状态变化保留真实交付字节并保留原始网络变化原因；
+    /// - 客户端在上传过程中主动取消 / Future 被 Drop 时，通过 Drop Guard 自动按已交付字节记账并落库；
+    /// - 收到任意 HTTP 响应即标志本地网络可达并复位网络保护器。
+    #[allow(clippy::too_many_arguments)]
+    async fn send_upstream_with_traffic(
+        &self,
+        provider_id: &str,
+        kind: super::traffic_optimizer::AttemptKind,
+        enc_str: &str,
+        url: &str,
+        target_for_log: &str,
+        method: &http::Method,
+        headers: http::HeaderMap,
+        extensions: &Extensions,
+        body_bytes: Vec<u8>,
+        request_is_streaming: bool,
+        preserve_exact_header_case: bool,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<
+        (ProxyResponse, Option<usize>),
+        (ProxyError, super::traffic_optimizer::SendTelemetry, Option<usize>),
+    > {
+        use super::traffic_optimizer::network_guard::{
+            DetailedNetworkClass, ErrorSource, FailureStage, SendTelemetry, UploadCertainty,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct SendCancelDropGuard<'a> {
+            forwarder: &'a RequestForwarder,
+            provider_id: String,
+            kind: super::traffic_optimizer::AttemptKind,
+            enc_str: String,
+            prepared_len: u64,
+            delivered_counter: Arc<AtomicU64>,
+            stale_retry_counter: Arc<AtomicU64>,
+            completed: bool,
+        }
+
+        impl Drop for SendCancelDropGuard<'_> {
+            fn drop(&mut self) {
+                if self.completed {
+                    return;
+                }
+                let Some(opt) = &self.forwarder.traffic_optimizer else {
+                    return;
+                };
+                let delivered = self
+                    .delivered_counter
+                    .load(Ordering::Relaxed)
+                    .min(self.prepared_len);
+                let stale = self.stale_retry_counter.load(Ordering::Relaxed);
+                let certainty = if delivered == 0 && stale == 0 {
+                    UploadCertainty::Confirmed
+                } else {
+                    UploadCertainty::TransportDelivered
+                };
+                let tel = SendTelemetry {
+                    prepared_body_bytes: self.prepared_len,
+                    delivered_body_bytes: delivered,
+                    stale_retry_body_bytes: stale,
+                    upload_certainty: certainty,
+                    failure_stage: FailureStage::ClientCancelled,
+                    error_source: ErrorSource::Client,
+                    detailed_error_class: DetailedNetworkClass::ClientCancelled.as_str().to_owned(),
+                    connect_ms: None,
+                    upload_ms: None,
+                    ttfb_ms: None,
+                    is_local_network_error: false,
+                };
+                let summary = DetailedNetworkClass::ClientCancelled
+                    .format_diagnostic_summary_with_stage(
+                        FailureStage::ClientCancelled,
+                        delivered.saturating_add(stale),
+                        None,
+                    );
+                if let Ok(mut guard) = self.forwarder.traffic_acc.lock() {
+                    if let Some(mut acc) = guard.take() {
+                        acc.record_wire_send_outcome(
+                            &self.provider_id,
+                            self.kind,
+                            &self.enc_str,
+                            &tel,
+                            499,
+                            "client_cancelled",
+                            &summary,
+                        );
+                        let record = acc.into_record(
+                            499,
+                            super::traffic_optimizer::RequestOutcome::Cancelled,
+                            0,
+                            None,
+                        );
+                        crate::route_desktop::traffic::record_async(
+                            Arc::new(self.forwarder.router.database().clone()),
+                            self.forwarder.app_handle.clone(),
+                            record,
+                            opt.config_snapshot(),
+                        );
+                    }
+                }
+            }
+        }
+
+        if self.traffic_optimizer.is_some() {
+            if let Ok(mut guard) = self.traffic_acc.lock() {
+                if let Some(acc) = guard.as_mut() {
+                    acc.mark_attempt_started();
+                }
+            }
+        }
+
+        let prepared_len = body_bytes.len() as u64;
+        let delivered_counter = Arc::new(AtomicU64::new(0));
+        let stale_retry_counter = Arc::new(AtomicU64::new(0));
+        let mut cancel_guard = SendCancelDropGuard {
+            forwarder: self,
+            provider_id: provider_id.to_owned(),
+            kind,
+            enc_str: enc_str.to_owned(),
+            prepared_len,
+            delivered_counter: delivered_counter.clone(),
+            stale_retry_counter: stale_retry_counter.clone(),
+            completed: false,
+        };
+
+        let send_res = self
+            .send_upstream_tracked_with_counters(
+                url,
+                target_for_log,
+                method,
+                headers,
+                extensions,
+                body_bytes,
+                request_is_streaming,
+                preserve_exact_header_case,
+                deadline,
+                delivered_counter,
+                stale_retry_counter,
+            )
+            .await;
+        cancel_guard.completed = true;
+
+        match send_res {
+            Ok((resp, tel)) => {
+                if let Some(opt) = &self.traffic_optimizer {
+                    opt.network_guard.record_transport_reachable();
+                }
+                if let Ok(mut nf) = self.last_network_fault.lock() {
+                    *nf = None;
+                }
+                let slot = if self.traffic_optimizer.is_some() {
+                    self.traffic_acc.lock().ok().and_then(|mut guard| {
+                        guard.as_mut().map(|acc| {
+                            acc.record_wire_send_outcome(
+                                provider_id,
+                                kind,
+                                enc_str,
+                                &tel,
+                                resp.status().as_u16(),
+                                "",
+                                "",
+                            )
+                        })
+                    })
+                } else {
+                    None
+                };
+                Ok((resp, slot))
+            }
+            Err((err, tel)) => {
+                let detailed_class = match tel.detailed_error_class.as_str() {
+                    "dns_failed" => DetailedNetworkClass::DnsFailed,
+                    "tcp_connect_failed" => DetailedNetworkClass::TcpConnectFailed,
+                    "tls_handshake_failed" => DetailedNetworkClass::TlsHandshakeFailed,
+                    "tls_cert_failed" => DetailedNetworkClass::TlsCertFailed,
+                    "connect_timeout" => DetailedNetworkClass::ConnectTimeout,
+                    "upload_interrupted" => DetailedNetworkClass::UploadInterrupted,
+                    "response_timeout" => DetailedNetworkClass::ResponseTimeout,
+                    "client_cancelled" => DetailedNetworkClass::ClientCancelled,
+                    "network_state_changed" => DetailedNetworkClass::NetworkStateChanged,
+                    _ => DetailedNetworkClass::TcpConnectFailed,
+                };
+                let diag_summary = detailed_class.format_diagnostic_summary_with_stage(
+                    tel.failure_stage,
+                    tel.delivered_body_bytes,
+                    None,
+                );
+
+                if let Some(opt) = &self.traffic_optimizer {
+                    if tel.is_local_network_error {
+                        let decision = opt.network_guard.record_local_connect_failure(
+                            provider_id,
+                            detailed_class,
+                            true,
+                        );
+                        if decision.evicted_idle_pools {
+                            log::info!(
+                                "[Traffic] 本地网络异常（{}），已清理空闲 HTTP/TCP 连接池",
+                                detailed_class.as_str()
+                            );
+                        }
+                        if let Ok(mut nf) = self.last_network_fault.lock() {
+                            *nf = Some(decision);
+                        }
+                    }
+                }
+                let slot = if self.traffic_optimizer.is_some() {
+                    self.traffic_acc.lock().ok().and_then(|mut guard| {
+                        guard.as_mut().map(|acc| {
+                            acc.record_wire_send_outcome(
+                                provider_id,
+                                kind,
+                                enc_str,
+                                &tel,
+                                0,
+                                detailed_class.as_str(),
+                                &diag_summary,
+                            )
+                        })
+                    })
+                } else {
+                    None
+                };
+                Err((err, tel, slot))
+            }
+        }
     }
 
     fn flush_failed_traffic(&self, error: &ProxyError) {
@@ -447,6 +680,42 @@ impl RequestForwarder {
             opt.config_snapshot(),
         );
     }
+}
+
+/// 兜底清理：若请求在两次重试间隙（`send_upstream_with_traffic` 之外）被客户端主动取消 / Future 被 Drop，
+/// 且账本中仍有已记录的上传尝试尚未落库，自动以 `Cancelled`（HTTP 499）异步持久化，避免跨协议漏账。
+impl Drop for RequestForwarder {
+    fn drop(&mut self) {
+        let Some(opt) = &self.traffic_optimizer else {
+            return;
+        };
+        let acc = self.traffic_acc.lock().ok().and_then(|mut g| g.take());
+        let Some(mut acc) = acc else {
+            return;
+        };
+        if acc.attempts.is_empty() && acc.primary_wire_bytes.is_none() && acc.files_upload_bytes == 0
+        {
+            return;
+        }
+        acc.last_failure_stage = super::traffic_optimizer::FailureStage::ClientCancelled;
+        acc.last_error_source = super::traffic_optimizer::ErrorSource::Client;
+        acc.last_error_class = "client_cancelled".to_owned();
+        let record = acc.into_record(
+            499,
+            super::traffic_optimizer::RequestOutcome::Cancelled,
+            0,
+            None,
+        );
+        crate::route_desktop::traffic::record_async(
+            Arc::new(self.router.database().clone()),
+            self.app_handle.clone(),
+            record,
+            opt.config_snapshot(),
+        );
+    }
+}
+
+impl RequestForwarder {
 
     pub fn copilot_auto_sessions(
         mut self,
@@ -1577,15 +1846,32 @@ impl RequestForwarder {
                                     attempt_started.elapsed().as_millis() as u64,
                                 );
                             }
-                            // 可重试：真正的 provider 故障 → 记录失败并更新熔断器/DB 健康度
-                            self.record_provider_failure(
-                                provider,
-                                app_type,
-                                permit,
-                                &e,
-                                format!("Provider {} 失败: {}", provider.name, e),
-                            )
-                            .await;
+                            // 检查是否由本机连续网络异常（如短时断网/多线路同时建连失败）引起：
+                            // 若有明确证据表明是本机网络抖动，不污染单供应商熔断与健康度，并在必要时施加有界短退避。
+                            let network_fault_decision = self
+                                .last_network_fault
+                                .lock()
+                                .ok()
+                                .and_then(|mut slot| slot.take());
+                            let treat_as_local_outage = network_fault_decision
+                                .is_some_and(|d| d.treat_as_local_outage_not_provider_fault);
+
+                            if treat_as_local_outage {
+                                log::warn!(
+                                    "[{app_type_str}] [NetworkGuard] 检测到本机连续网络异常，将本次建连失败与供应商 {} 自身健康度解耦（不误熔断）",
+                                    provider.name
+                                );
+                            } else {
+                                // 可重试：真正的 provider 故障 → 记录失败并更新熔断器/DB 健康度
+                                self.record_provider_failure(
+                                    provider,
+                                    app_type,
+                                    permit,
+                                    &e,
+                                    format!("Provider {} 失败: {}", provider.name, e),
+                                )
+                                .await;
+                            }
 
                             let (log_code, log_message) = build_retryable_failure_log(
                                 &provider.name,
@@ -1596,7 +1882,8 @@ impl RequestForwarder {
                             log::warn!("[{app_type_str}] [{log_code}] {log_message}");
 
                             // 大请求重传保护与全链路共享重试预算校验：
-                            // 防止网络异常时反复重传几十 MiB（包括“小首发 + 大回退”后继续跨供应商重传）
+                            // 使用 prepared_upload_bytes / raw_request_bytes 保持保守预估，
+                            // 确保建连失败统计归零后不会意外放宽大请求重传保护！
                             let (large_guard_triggered, budget_exhausted_reason) = {
                                 let opt_policy = self
                                     .traffic_optimizer
@@ -1612,8 +1899,8 @@ impl RequestForwarder {
                                             .ok()
                                             .and_then(|g| {
                                                 g.as_ref().map(|a| {
-                                                    a.primary_wire_bytes
-                                                        .unwrap_or(0)
+                                                    a.prepared_upload_bytes
+                                                        .max(a.primary_wire_bytes.unwrap_or(0))
                                                         .max(a.raw_request_bytes)
                                                 })
                                             })
@@ -1630,8 +1917,12 @@ impl RequestForwarder {
                                             if a.incremental_used {
                                                 a.raw_request_bytes
                                             } else {
-                                                a.primary_wire_bytes
-                                                    .unwrap_or(a.raw_request_bytes)
+                                                let prepared_or_primary = if a.prepared_upload_bytes > 0 {
+                                                    a.prepared_upload_bytes
+                                                } else {
+                                                    a.primary_wire_bytes.unwrap_or(a.raw_request_bytes)
+                                                };
+                                                prepared_or_primary.max(1)
                                             }
                                         })
                                     })
@@ -1699,7 +1990,10 @@ impl RequestForwarder {
                             let has_more_providers = provider_idx + 1 < providers.len()
                                 && attempted_providers < self.max_attempts;
                             if has_more_providers {
-                                if let Some(wait) = rate_limit_wait {
+                                let backoff = rate_limit_wait.or_else(|| {
+                                    network_fault_decision.and_then(|d| d.short_backoff)
+                                });
+                                if let Some(wait) = backoff {
                                     if !wait.is_zero() {
                                         tokio::time::sleep(wait).await;
                                     }
@@ -3130,19 +3424,12 @@ impl RequestForwarder {
                                 }
                             }
 
-                            // 将实际发生的首次文件上传字节（含 multipart 表单开销）逐条记入逻辑请求账本；缓存命中 uploads 为空，绝不重复算上传
+                            // 将实际发生的首次文件上传分阶段记入逻辑请求账本（建连失败记 0 B，缓存命中不记上传）
                             if !files_outcome.uploads.is_empty() {
                                 if let Ok(mut guard) = self.traffic_acc.lock() {
                                     if let Some(acc) = guard.as_mut() {
                                         for up in &files_outcome.uploads {
-                                            acc.record_file_upload(
-                                                &provider.id,
-                                                up.wire_bytes,
-                                                up.status_code,
-                                                up.is_estimated,
-                                                &up.error_class,
-                                                &up.error_summary,
-                                            );
+                                            acc.record_file_upload_staged(&provider.id, up);
                                         }
                                     }
                                 }
@@ -3391,16 +3678,18 @@ impl RequestForwarder {
             }
         }
 
-        let mut current_attempt_slot: Option<usize> = None;
+        let mut current_attempt_slot: Option<usize>;
         let mut current_wire_bytes = body_bytes.len() as u64;
-        if self.traffic_optimizer.is_some() {
-            let enc_str = traffic_wire_encoding.unwrap_or("identity");
+        let primary_enc_str = traffic_wire_encoding.unwrap_or("identity");
+        let primary_attempt_kind = if self.traffic_optimizer.is_some() {
             let is_failover = self
                 .traffic_acc
                 .lock()
                 .ok()
                 .and_then(|g| g.as_ref().map(|acc| acc.primary_wire_bytes.is_some()))
                 .unwrap_or(false);
+            // 保留重试预算的保守预估机制：发送前先按计划字节校验/预扣预算，
+            // 但真实上传流量严格等到 send_upstream_with_traffic 返回后再按阶段记账！
             if is_failover {
                 let allowed = self
                     .traffic_budget
@@ -3419,31 +3708,24 @@ impl RequestForwarder {
                         denial.as_str()
                     )));
                 }
-            } else if let Ok(mut bguard) = self.traffic_budget.lock() {
-                if let Some(b) = bguard.as_mut() {
-                    b.charge_initial_or_auxiliary(current_wire_bytes, true);
+                super::traffic_optimizer::AttemptKind::Failover
+            } else {
+                if let Ok(mut bguard) = self.traffic_budget.lock() {
+                    if let Some(b) = bguard.as_mut() {
+                        b.charge_initial_or_auxiliary(current_wire_bytes, true);
+                    }
                 }
+                super::traffic_optimizer::AttemptKind::Primary
             }
-            if let Ok(mut guard) = self.traffic_acc.lock() {
-                if let Some(acc) = guard.as_mut() {
-                    let kind = if is_failover {
-                        super::traffic_optimizer::AttemptKind::Failover
-                    } else {
-                        super::traffic_optimizer::AttemptKind::Primary
-                    };
-                    current_attempt_slot = Some(acc.record_wire_send_detailed(
-                        &provider.id,
-                        kind,
-                        current_wire_bytes,
-                        enc_str,
-                        false,
-                    ));
-                }
-            }
-        }
+        } else {
+            super::traffic_optimizer::AttemptKind::Primary
+        };
 
         let initial_send = self
-            .send_upstream(
+            .send_upstream_with_traffic(
+                &provider.id,
+                primary_attempt_kind,
+                primary_enc_str,
                 &url,
                 &target_for_log,
                 method,
@@ -3457,12 +3739,15 @@ impl RequestForwarder {
             .await;
 
         // 发送阶段断连/超时安全处理：
-        // - 按错误分类区分可安全回退的断连 vs 模糊超时/取消；
-        // - 必须经过全链路共享重试预算校验（尤其拦截“小首发 + 几十 MiB 大回退”超预算）；
-        // - 偶发断连回退成功仅触发有限冷却（cooldown），绝不永久封禁；全量也失败时保留两次错误供诊断。
+        // - 本地网络建连失败（DNS/TCP/TLS/ConnectTimeout/NetworkChanged）已严格记为 0 B 请求体上传，
+        //   绝不触发能力矩阵降级，也不在不可达链路上盲目放大回退全量上下文；
+        // - 已建连后的断流/超时按错误分类与共享预算校验是否执行安全回退；全量也失败时保留两次错误供诊断。
         let mut response = match initial_send {
-            Ok(resp) => resp,
-            Err(send_err) => {
+            Ok((resp, slot)) => {
+                current_attempt_slot = slot;
+                resp
+            }
+            Err((send_err, send_tel, _slot)) => {
                 let err_class = super::traffic_optimizer::classify_upstream_error(
                     &send_err,
                     traffic_wire_encoding,
@@ -3470,20 +3755,25 @@ impl RequestForwarder {
                     traffic_files_fallback.is_some(),
                     None,
                 );
-                let first_summary =
-                    super::traffic_optimizer::capabilities::sanitize_reason(&send_err.to_string());
-                if let Ok(mut guard) = self.traffic_acc.lock() {
-                    if let Some(acc) = guard.as_mut() {
-                        if let Some(slot) = current_attempt_slot {
-                            // 发送阶段出错无法确认对端是否收到全部字节，显式标记为估算
-                            acc.finish_attempt(slot, 0, 0, true, err_class.label(), &first_summary);
-                        }
-                    }
-                }
+                let first_summary = if !send_tel.detailed_error_class.is_empty() {
+                    format!(
+                        "{}（阶段：{}，请求体上传：{} B）",
+                        send_tel.detailed_error_class,
+                        send_tel.failure_stage.label_zh(),
+                        send_tel.delivered_body_bytes
+                    )
+                } else {
+                    super::traffic_optimizer::capabilities::sanitize_reason(&send_err.to_string())
+                };
                 if let Ok(mut bguard) = self.traffic_budget.lock() {
                     if let Some(b) = bguard.as_mut() {
                         b.record_error("primary_send", None, &err_class, first_summary.clone());
                     }
+                }
+
+                // 本地网络建连失败（未连上上游）严禁归咎于增量上下文或压缩能力，也不重复回退大请求
+                if send_tel.is_local_network_error {
+                    return Err(send_err);
                 }
 
                 if let (Some(opt), Some((fallback_body, inc_scope_key, chain_key))) = (
@@ -3550,17 +3840,13 @@ impl RequestForwarder {
                         if let Some(acc) = guard.as_mut() {
                             acc.incremental_used = false;
                             acc.optimized_request_bytes = fb_plain_len;
-                            current_attempt_slot = Some(acc.record_wire_send_detailed(
-                                &provider.id,
-                                super::traffic_optimizer::AttemptKind::CompatFallback,
-                                fb_wire_len,
-                                fb_enc,
-                                false,
-                            ));
                         }
                     }
                     match self
-                        .send_upstream(
+                        .send_upstream_with_traffic(
+                            &provider.id,
+                            super::traffic_optimizer::AttemptKind::CompatFallback,
+                            fb_enc,
                             &url,
                             &target_for_log,
                             method,
@@ -3573,7 +3859,8 @@ impl RequestForwarder {
                         )
                         .await
                     {
-                        Ok(fb_resp) => {
+                        Ok((fb_resp, fb_slot)) => {
+                            current_attempt_slot = fb_slot;
                             if fb_resp.status().is_success() {
                                 // 偶发断连仅触发有限冷却，绝不永久判定不支持
                                 opt.capabilities.mark_auto_cooldown(
@@ -3587,7 +3874,7 @@ impl RequestForwarder {
                             }
                             fb_resp
                         }
-                        Err(fb_err) => {
+                        Err((fb_err, _fb_tel, _fb_slot)) => {
                             let fb_class = super::traffic_optimizer::classify_upstream_error(
                                 &fb_err,
                                 traffic_wire_encoding,
@@ -3599,20 +3886,6 @@ impl RequestForwarder {
                                 super::traffic_optimizer::capabilities::sanitize_reason(
                                     &fb_err.to_string(),
                                 );
-                            if let Ok(mut guard) = self.traffic_acc.lock() {
-                                if let Some(acc) = guard.as_mut() {
-                                    if let Some(slot) = current_attempt_slot {
-                                        acc.finish_attempt(
-                                            slot,
-                                            0,
-                                            0,
-                                            true,
-                                            fb_class.label(),
-                                            &fb_summary,
-                                        );
-                                    }
-                                }
-                            }
                             let combined = if let Ok(mut bguard) = self.traffic_budget.lock() {
                                 if let Some(b) = bguard.as_mut() {
                                     b.record_error("full_fallback", None, &fb_class, fb_summary);
@@ -3736,6 +4009,11 @@ impl RequestForwarder {
                     break;
                 }
 
+                let resp_content_type = response
+                    .headers()
+                    .get(http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
                 let err = upstream_error(response, request_deadline, &log_secrets).await?;
                 let err_class = super::traffic_optimizer::classify_upstream_error(
                     &err,
@@ -3744,26 +4022,46 @@ impl RequestForwarder {
                     traffic_files_fallback.is_some(),
                     retry_after_hdr.as_deref(),
                 );
-                let err_summary = match &err {
+                let (detailed_label, err_summary) = match &err {
                     ProxyError::UpstreamError { status, body } => {
-                        super::traffic_optimizer::sanitize_error_summary(
-                            *status,
-                            body.as_deref().unwrap_or(""),
-                        )
+                        let raw_b = body.as_deref().unwrap_or("");
+                        let is_html = super::traffic_optimizer::is_html_error_page(
+                            resp_content_type.as_deref(),
+                            raw_b,
+                        );
+                        let summary = super::traffic_optimizer::sanitize_error_summary(*status, raw_b);
+                        let label = if is_html {
+                            "proxy_html_error_page"
+                        } else if matches!(
+                            err_class,
+                            super::traffic_optimizer::UpstreamErrorClass::UpstreamProcessingError400 { .. }
+                        ) {
+                            "upstream_processing_400"
+                        } else if *status == 400 {
+                            "upstream_http_400"
+                        } else if (500..600).contains(status) {
+                            "upstream_http_5xx"
+                        } else {
+                            err_class.label()
+                        };
+                        (label, summary)
                     }
-                    other => {
-                        super::traffic_optimizer::capabilities::sanitize_reason(&other.to_string())
-                    }
+                    other => (
+                        err_class.label(),
+                        super::traffic_optimizer::capabilities::sanitize_reason(&other.to_string()),
+                    ),
                 };
                 if let Ok(mut guard) = self.traffic_acc.lock() {
                     if let Some(acc) = guard.as_mut() {
                         if let Some(slot) = current_attempt_slot {
-                            acc.finish_attempt(
+                            acc.finish_attempt_detailed(
                                 slot,
                                 status_u16,
                                 0,
                                 false,
-                                err_class.label(),
+                                super::traffic_optimizer::FailureStage::UpstreamHttp,
+                                super::traffic_optimizer::ErrorSource::UpstreamHttp,
+                                detailed_label,
                                 &err_summary,
                             );
                         }
@@ -3780,10 +4078,12 @@ impl RequestForwarder {
                     }
                 }
 
-                // 普通业务错误（400/404/422 且与增量/文件/编码无关）绝不盲目兼容回退
+                // 普通业务错误或 HTTP 400 `upstream_error`（状态码与正文语义不一致）：
+                // 绝不盲目自动重试、绝不降级 gzip/zstd/增量能力、绝不永久熔断
                 if matches!(
                     err_class,
                     super::traffic_optimizer::UpstreamErrorClass::ClientBusinessError { .. }
+                        | super::traffic_optimizer::UpstreamErrorClass::UpstreamProcessingError400 { .. }
                 ) {
                     return Err(err);
                 }
@@ -3830,19 +4130,11 @@ impl RequestForwarder {
                         );
                         had_fallback_failure_context = true;
                         current_wire_bytes = plain_len;
-                        if let Ok(mut guard) = self.traffic_acc.lock() {
-                            if let Some(acc) = guard.as_mut() {
-                                current_attempt_slot = Some(acc.record_wire_send_detailed(
-                                    &provider.id,
-                                    super::traffic_optimizer::AttemptKind::CompatFallback,
-                                    plain_len,
-                                    "identity",
-                                    false,
-                                ));
-                            }
-                        }
-                        response = self
-                            .send_upstream(
+                        let (fb_resp, fb_slot) = self
+                            .send_upstream_with_traffic(
+                                &provider.id,
+                                super::traffic_optimizer::AttemptKind::CompatFallback,
+                                "identity",
                                 &url,
                                 &target_for_log,
                                 method,
@@ -3853,7 +4145,10 @@ impl RequestForwarder {
                                 preserve_exact_header_case,
                                 request_deadline,
                             )
-                            .await?;
+                            .await
+                            .map_err(|(e, _, _)| e)?;
+                        current_attempt_slot = fb_slot;
+                        response = fb_resp;
                         continue;
                     }
                 }
@@ -3962,17 +4257,13 @@ impl RequestForwarder {
                             if let Some(acc) = guard.as_mut() {
                                 acc.incremental_used = false;
                                 acc.optimized_request_bytes = fb_plain_len;
-                                current_attempt_slot = Some(acc.record_wire_send_detailed(
-                                    &provider.id,
-                                    super::traffic_optimizer::AttemptKind::CompatFallback,
-                                    fb_wire_len,
-                                    fb_enc,
-                                    false,
-                                ));
                             }
                         }
-                        response = self
-                            .send_upstream(
+                        let (fb_resp, fb_slot) = self
+                            .send_upstream_with_traffic(
+                                &provider.id,
+                                super::traffic_optimizer::AttemptKind::CompatFallback,
+                                fb_enc,
                                 &url,
                                 &target_for_log,
                                 method,
@@ -3983,7 +4274,10 @@ impl RequestForwarder {
                                 preserve_exact_header_case,
                                 request_deadline,
                             )
-                            .await?;
+                            .await
+                            .map_err(|(e, _, _)| e)?;
+                        current_attempt_slot = fb_slot;
+                        response = fb_resp;
                         if explicit_inc_reject {
                             opt.capabilities.mark_auto_unsupported(
                                 Some(db_for_caps),
@@ -4099,17 +4393,13 @@ impl RequestForwarder {
                             if let Some(acc) = guard.as_mut() {
                                 acc.files_api_used = false;
                                 acc.optimized_request_bytes = fb_plain_len;
-                                current_attempt_slot = Some(acc.record_wire_send_detailed(
-                                    &provider.id,
-                                    super::traffic_optimizer::AttemptKind::CompatFallback,
-                                    fb_wire_len,
-                                    fb_enc,
-                                    false,
-                                ));
                             }
                         }
-                        response = self
-                            .send_upstream(
+                        let (fb_resp, fb_slot) = self
+                            .send_upstream_with_traffic(
+                                &provider.id,
+                                super::traffic_optimizer::AttemptKind::CompatFallback,
+                                fb_enc,
                                 &url,
                                 &target_for_log,
                                 method,
@@ -4120,7 +4410,10 @@ impl RequestForwarder {
                                 preserve_exact_header_case,
                                 request_deadline,
                             )
-                            .await?;
+                            .await
+                            .map_err(|(e, _, _)| e)?;
+                        current_attempt_slot = fb_slot;
+                        response = fb_resp;
                         if explicit_file_reject && !looks_like_expired_file {
                             opt.capabilities.mark_auto_unsupported(
                                 Some(db_for_caps),
@@ -4177,19 +4470,11 @@ impl RequestForwarder {
                         }
                         had_fallback_failure_context = true;
                         current_wire_bytes = plain_len;
-                        if let Ok(mut guard) = self.traffic_acc.lock() {
-                            if let Some(acc) = guard.as_mut() {
-                                current_attempt_slot = Some(acc.record_wire_send_detailed(
-                                    &provider.id,
-                                    super::traffic_optimizer::AttemptKind::CompatFallback,
-                                    plain_len,
-                                    "identity",
-                                    false,
-                                ));
-                            }
-                        }
-                        response = self
-                            .send_upstream(
+                        let (fb_resp, fb_slot) = self
+                            .send_upstream_with_traffic(
+                                &provider.id,
+                                super::traffic_optimizer::AttemptKind::CompatFallback,
+                                "identity",
                                 &url,
                                 &target_for_log,
                                 method,
@@ -4200,7 +4485,10 @@ impl RequestForwarder {
                                 preserve_exact_header_case,
                                 request_deadline,
                             )
-                            .await?;
+                            .await
+                            .map_err(|(e, _, _)| e)?;
+                        current_attempt_slot = fb_slot;
+                        response = fb_resp;
                         if response.status().is_success() {
                             if let Some(scope) = traffic_scope.as_ref() {
                                 let cap = if enc == "zstd" {
@@ -4329,8 +4617,11 @@ impl RequestForwarder {
                         "Failed to serialize optional-parameter retry body: {error}"
                     ))
                 })?;
-                response = self
-                    .send_upstream(
+                let (retry_resp, retry_slot) = self
+                    .send_upstream_with_traffic(
+                        &provider.id,
+                        super::traffic_optimizer::AttemptKind::CompatFallback,
+                        "identity",
                         &url,
                         &target_for_log,
                         method,
@@ -4341,7 +4632,10 @@ impl RequestForwarder {
                         preserve_exact_header_case,
                         request_deadline,
                     )
-                    .await?;
+                    .await
+                    .map_err(|(e, _, _)| e)?;
+                response = retry_resp;
+                current_attempt_slot = retry_slot;
             }
         }
 
@@ -4413,7 +4707,65 @@ impl RequestForwarder {
                     *slot = parsed;
                 }
             }
-            Err(upstream_error(response, request_deadline, &log_secrets).await?)
+            let resp_ct = response
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let err = upstream_error(response, request_deadline, &log_secrets).await?;
+            if self.traffic_optimizer.is_some() {
+                if let ProxyError::UpstreamError { status: st, body } = &err {
+                    let raw_b = body.as_deref().unwrap_or("");
+                    let is_html = super::traffic_optimizer::is_html_error_page(resp_ct.as_deref(), raw_b);
+                    let is_up400 = super::traffic_optimizer::is_upstream_processing_error_400(*st, raw_b);
+                    let label = if is_html {
+                        "proxy_html_error_page"
+                    } else if is_up400 {
+                        "upstream_processing_400"
+                    } else {
+                        match *st {
+                            400 => "upstream_http_400",
+                            401 | 403 => "upstream_auth_failed",
+                            413 => "payload_too_large",
+                            429 => "upstream_rate_limited",
+                            500..=599 => "upstream_http_5xx",
+                            _ => "client_business_error",
+                        }
+                    };
+                    let summary = super::traffic_optimizer::sanitize_error_summary(*st, raw_b);
+                    if let Ok(mut guard) = self.traffic_acc.lock() {
+                        if let Some(acc) = guard.as_mut() {
+                            if let Some(slot) = current_attempt_slot {
+                                acc.finish_attempt_detailed(
+                                    slot,
+                                    *st,
+                                    0,
+                                    false,
+                                    super::traffic_optimizer::FailureStage::UpstreamHttp,
+                                    super::traffic_optimizer::ErrorSource::UpstreamHttp,
+                                    label,
+                                    &summary,
+                                );
+                            }
+                        }
+                    }
+                    if let Ok(mut bguard) = self.traffic_budget.lock() {
+                        if let Some(b) = bguard.as_mut() {
+                            if b.errors.is_empty() {
+                                let cls = super::traffic_optimizer::classify_upstream_error(
+                                    &err,
+                                    traffic_wire_encoding,
+                                    false,
+                                    false,
+                                    None,
+                                );
+                                b.record_error("upstream_http", Some(*st), &cls, summary);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err)
         }
     }
 

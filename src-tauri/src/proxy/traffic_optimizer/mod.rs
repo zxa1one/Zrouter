@@ -12,11 +12,17 @@ pub mod capabilities;
 pub mod config;
 pub mod image_opt;
 pub mod incremental;
+pub mod network_guard;
+pub mod privacy;
 pub mod retry_budget;
 pub mod stats;
 pub mod wire_compress;
 #[cfg(test)]
 mod e2e_tests;
+#[cfg(test)]
+mod v301_audit_tests;
+#[cfg(test)]
+mod v301_socket_matrix_tests;
 #[cfg(test)]
 mod v3_spec_tests;
 
@@ -32,6 +38,10 @@ pub use image_opt::{preview_image_optimization, ImageOptCache, ImageOptimization
 pub use incremental::{
     build_chain_key, try_rewrite_responses_images_with_files_api, IncrementalContextStore,
     PendingIncrementalCommit,
+};
+pub use network_guard::{
+    is_html_error_page, is_upstream_processing_error_400, ErrorSource, FailureStage,
+    NetworkHealthGuard, SendTelemetry,
 };
 pub use retry_budget::{
     classify_upstream_error, parse_retry_after_header, request_contains_tool_execution_context,
@@ -145,6 +155,7 @@ pub struct TrafficOptimizer {
     pub images: ImageOptCache,
     pub incremental: IncrementalContextStore,
     pub capabilities: Arc<CapabilityRegistry>,
+    pub network_guard: NetworkHealthGuard,
 }
 
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
@@ -176,6 +187,7 @@ impl TrafficOptimizer {
             images: ImageOptCache::default(),
             incremental: IncrementalContextStore::default(),
             capabilities: Arc::new(CapabilityRegistry::default()),
+            network_guard: NetworkHealthGuard::default(),
         })
     }
 

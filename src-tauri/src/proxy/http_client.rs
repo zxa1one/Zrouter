@@ -209,6 +209,33 @@ pub(crate) fn adopt_system_proxy_candidate(candidate: Client, generation: u64) {
     log::info!("[GlobalProxy] [GP-011] System proxy changed, rebuilt client for the current one");
 }
 
+/// 连续本地网络故障或网络恢复时主动清理旧连接池：
+/// 沿用用户当前代理配置（绝不修改系统代理或 TLS 校验），仅重建 reqwest 客户端实例以丢弃半开/失效连接。
+pub(crate) fn evict_idle_connections_on_network_fault() {
+    let (proxy_url, generation) = {
+        let Ok(state) = PROXY_STATE.read() else {
+            return;
+        };
+        (state.proxy_url.clone(), state.generation)
+    };
+    let Ok(fresh) = build_client(proxy_url.as_deref()) else {
+        return;
+    };
+    let Ok(mut state) = PROXY_STATE.write() else {
+        return;
+    };
+    if state.generation != generation {
+        return;
+    }
+    let previous = state.client.replace(fresh);
+    state.generation = generation.wrapping_add(1);
+    state.no_redirect = None;
+    state.https_only = None;
+    drop(state);
+    drop(previous);
+    log::info!("[GlobalProxy] [GP-012] Network fault detected, evicted pooled HTTP connections");
+}
+
 /// 全局客户端的代际，每次替换递增
 #[cfg(test)]
 pub(crate) fn generation() -> u64 {

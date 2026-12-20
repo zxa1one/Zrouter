@@ -831,7 +831,9 @@ pub(super) fn z_stop_authenticity(
 }
 
 fn export(report: &Report, path: &Path) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(report).map_err(|_| "无法生成鉴真报告。")?;
+    let mut val = serde_json::to_value(report).map_err(|_| "无法生成鉴真报告。")?;
+    crate::proxy::traffic_optimizer::privacy::sanitize_authenticity_export_value(&mut val);
+    let bytes = serde_json::to_vec_pretty(&val).map_err(|_| "无法生成鉴真报告。")?;
     crate::config::atomic_write_private(path, &bytes).map_err(|_| "无法写入鉴真报告。".into())
 }
 

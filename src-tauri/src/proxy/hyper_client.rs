@@ -63,9 +63,55 @@ impl OriginalHeaderCases {
     }
 }
 
+/// 16 KiB 零拷贝定长请求体流，为 hyper-util 回退路径提供精确流式交付计数（同时维持定长 `Content-Length`）。
+struct CountingBytesBody {
+    data: Bytes,
+    offset: usize,
+    counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl CountingBytesBody {
+    fn new(data: Bytes, counter: std::sync::Arc<std::sync::atomic::AtomicU64>) -> Self {
+        Self {
+            data,
+            offset: 0,
+            counter,
+        }
+    }
+}
+
+impl hyper::body::Body for CountingBytesBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        if self.offset >= self.data.len() {
+            return std::task::Poll::Ready(None);
+        }
+        const CHUNK: usize = 16 * 1024;
+        let end = (self.offset + CHUNK).min(self.data.len());
+        let chunk = self.data.slice(self.offset..end);
+        self.offset = end;
+        self.counter
+            .fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.offset >= self.data.len()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        hyper::body::SizeHint::with_exact((self.data.len().saturating_sub(self.offset)) as u64)
+    }
+}
+
 type HyperClient = Client<
     hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
-    http_body_util::Full<Bytes>,
+    CountingBytesBody,
 >;
 
 /// Lazily-initialized hyper client with header-case preservation enabled.
@@ -305,7 +351,7 @@ impl ProxyResponse {
 ///
 /// `log_display` is a caller-supplied, already-sanitized string used only for
 /// logging; this layer never derives a log value from the raw `uri`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub async fn send_request(
     uri: http::Uri,
     log_display: &str,
@@ -316,6 +362,81 @@ pub async fn send_request(
     timeout: std::time::Duration,
     proxy_url: Option<&str>,
 ) -> Result<ProxyResponse, ProxyError> {
+    send_request_tracked(
+        uri,
+        log_display,
+        method,
+        headers,
+        original_extensions,
+        body,
+        timeout,
+        proxy_url,
+    )
+    .await
+    .map(|(resp, _)| resp)
+    .map_err(|(err, _)| err)
+}
+
+/// 发送请求并返回分阶段传输遥测（准备发送字节、套接字实际写入请求体字节、失败阶段与确定性）。
+#[allow(clippy::too_many_arguments)]
+pub async fn send_request_tracked(
+    uri: http::Uri,
+    log_display: &str,
+    method: http::Method,
+    headers: http::HeaderMap,
+    original_extensions: http::Extensions,
+    body: Vec<u8>,
+    timeout: std::time::Duration,
+    proxy_url: Option<&str>,
+) -> Result<
+    (ProxyResponse, super::traffic_optimizer::network_guard::SendTelemetry),
+    (ProxyError, super::traffic_optimizer::network_guard::SendTelemetry),
+> {
+    let written = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let stale = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let pre_send = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    send_request_tracked_with_counters(
+        uri,
+        log_display,
+        method,
+        headers,
+        original_extensions,
+        body,
+        timeout,
+        proxy_url,
+        written,
+        stale,
+        pre_send,
+    )
+    .await
+}
+
+/// 同 [`send_request_tracked`]，但接受外部共享计数器，供外层超时或客户端取消 Drop Guard 精确回收已写字节。
+#[allow(clippy::too_many_arguments)]
+pub async fn send_request_tracked_with_counters(
+    uri: http::Uri,
+    log_display: &str,
+    method: http::Method,
+    headers: http::HeaderMap,
+    original_extensions: http::Extensions,
+    body: Vec<u8>,
+    timeout: std::time::Duration,
+    proxy_url: Option<&str>,
+    written_body_counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    stale_retry_counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pre_send_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<
+    (ProxyResponse, super::traffic_optimizer::network_guard::SendTelemetry),
+    (ProxyError, super::traffic_optimizer::network_guard::SendTelemetry),
+> {
+    use super::traffic_optimizer::network_guard::{
+        classify_hyper_transport_failure, SendTelemetry,
+    };
+
+    let started = std::time::Instant::now();
+    let prepared_len = body.len() as u64;
+    pre_send_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+
     // Extract our own OriginalHeaderCases if available
     let original_cases = original_extensions.get::<OriginalHeaderCases>().cloned();
     let has_cases = original_cases
@@ -338,44 +459,153 @@ pub async fn send_request(
         // Primary path: use raw write + hyper handshake for exact header casing
         let result = tokio::time::timeout(
             timeout,
-            send_raw_request(&uri, &method, &headers, original_cases, &body, proxy_url),
+            send_raw_request_tracked(
+                &uri,
+                &method,
+                &headers,
+                original_cases,
+                &body,
+                proxy_url,
+                Some((
+                    written_body_counter.clone(),
+                    stale_retry_counter.clone(),
+                    pre_send_flag.clone(),
+                )),
+            ),
         )
-        .await
-        .map_err(|_| ProxyError::Timeout(format!("请求超时: {}s", timeout.as_secs())))?;
+        .await;
 
         match result {
-            Ok(resp) => return Ok(resp),
-            Err(RawExchangeError::Final(e)) => return Err(e),
-            Err(RawExchangeError::DirectFallback(e)) => {
+            Err(_) => {
+                let err = ProxyError::Timeout(format!("请求超时: {}s", timeout.as_secs()));
+                let elapsed = started.elapsed().as_millis() as u64;
+                let wrote = written_body_counter
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .min(prepared_len);
+                let stale = stale_retry_counter.load(std::sync::atomic::Ordering::Relaxed);
+                let pre = pre_send_flag.load(std::sync::atomic::Ordering::Relaxed);
+                let (_, mut tel) =
+                    classify_hyper_transport_failure(&err, prepared_len, wrote, pre, elapsed);
+                tel.stale_retry_body_bytes = stale;
+                return Err((err, tel));
+            }
+            Ok(Ok(resp)) => {
+                let elapsed = started.elapsed().as_millis() as u64;
+                let wrote = written_body_counter
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .min(prepared_len);
+                let stale = stale_retry_counter.load(std::sync::atomic::Ordering::Relaxed);
+                let mut tel = SendTelemetry::for_http_response(
+                    resp.status().as_u16(),
+                    prepared_len,
+                    wrote,
+                    elapsed,
+                    None,
+                    None,
+                );
+                tel.stale_retry_body_bytes = stale;
+                return Ok((resp, tel));
+            }
+            Ok(Err(RawExchangeError::Final(e))) => {
+                let elapsed = started.elapsed().as_millis() as u64;
+                let wrote = written_body_counter
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .min(prepared_len);
+                let stale = stale_retry_counter.load(std::sync::atomic::Ordering::Relaxed);
+                let pre = pre_send_flag.load(std::sync::atomic::Ordering::Relaxed);
+                let (_, mut tel) =
+                    classify_hyper_transport_failure(&e, prepared_len, wrote, pre, elapsed);
+                tel.stale_retry_body_bytes = stale;
+                return Err((e, tel));
+            }
+            Ok(Err(RawExchangeError::DirectFallback(e))) => {
                 log::warn!("[HyperClient] Raw write failed, falling back to hyper-util: {e}");
+                // 若 raw 路径此前已经写了部分正文，先转入 stale_retry_counter，避免与回退路径混叠
+                let prev_wrote = written_body_counter
+                    .swap(0, std::sync::atomic::Ordering::Relaxed)
+                    .min(prepared_len);
+                if prev_wrote > 0 {
+                    stale_retry_counter
+                        .fetch_add(prev_wrote, std::sync::atomic::Ordering::Relaxed);
+                }
                 // Fall through to hyper-util Client
             }
         }
     }
 
-    // Fallback: hyper-util Client (title-case headers, no proxy support)
+    // Fallback: hyper-util Client (title-case headers, no proxy support) — 使用 16 KiB 计数流追踪真实交付字节
     let mut req = http::Request::builder()
         .method(method)
         .uri(&uri)
-        .body(http_body_util::Full::new(Bytes::from(body)))
-        .map_err(|e| ProxyError::ForwardFailed(format!("Failed to build request: {e}")))?;
+        .body(CountingBytesBody::new(
+            Bytes::from(body),
+            written_body_counter.clone(),
+        ))
+        .map_err(|e| {
+            let err = ProxyError::ForwardFailed(format!("Failed to build request: {e}"));
+            let elapsed = started.elapsed().as_millis() as u64;
+            let (_, mut tel) = classify_hyper_transport_failure(&err, prepared_len, 0, true, elapsed);
+            tel.stale_retry_body_bytes =
+                stale_retry_counter.load(std::sync::atomic::Ordering::Relaxed);
+            (err, tel)
+        })?;
 
     *req.headers_mut() = headers;
     *req.extensions_mut() = original_extensions;
 
     let client = global_hyper_client();
-    let resp = tokio::time::timeout(timeout, client.request(req))
-        .await
-        .map_err(|_| ProxyError::Timeout(format!("请求超时: {}s", timeout.as_secs())))?
-        .map_err(|e| {
-            ProxyError::ForwardFailed(format!(
+    let resp = match tokio::time::timeout(timeout, client.request(req)).await {
+        Err(_) => {
+            let err = ProxyError::Timeout(format!("请求超时: {}s", timeout.as_secs()));
+            let elapsed = started.elapsed().as_millis() as u64;
+            let wrote = written_body_counter
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .min(prepared_len);
+            let (_, mut tel) =
+                classify_hyper_transport_failure(&err, prepared_len, wrote, false, elapsed);
+            tel.stale_retry_body_bytes =
+                stale_retry_counter.load(std::sync::atomic::Ordering::Relaxed);
+            return Err((err, tel));
+        }
+        Ok(Err(e)) => {
+            let is_connect = e.is_connect();
+            let err = ProxyError::ForwardFailed(format!(
                 "上游请求失败: {}",
                 super::error::describe_error_chain(&e)
-            ))
-        })?;
+            ));
+            let elapsed = started.elapsed().as_millis() as u64;
+            let wrote = written_body_counter
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .min(prepared_len);
+            let (_, mut tel) =
+                classify_hyper_transport_failure(&err, prepared_len, wrote, is_connect, elapsed);
+            tel.stale_retry_body_bytes =
+                stale_retry_counter.load(std::sync::atomic::Ordering::Relaxed);
+            return Err((err, tel));
+        }
+        Ok(Ok(r)) => r,
+    };
 
+    let elapsed = started.elapsed().as_millis() as u64;
+    let wrote = written_body_counter
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .min(prepared_len);
+    let stale = stale_retry_counter.load(std::sync::atomic::Ordering::Relaxed);
+    let status_u16 = resp.status().as_u16();
+    let mut tel = SendTelemetry::for_http_response(
+        status_u16,
+        prepared_len,
+        wrote,
+        elapsed,
+        None,
+        None,
+    );
+    tel.stale_retry_body_bytes = stale;
     // Not tied to the pool: this body ends with its own pooled hyper-util connection.
-    Ok(ProxyResponse::Hyper(resp.map(TrackedBody::untracked)))
+    Ok((
+        ProxyResponse::Hyper(resp.map(TrackedBody::untracked)),
+        tel,
+    ))
 }
 
 /// TCP or TLS stream returned by `connect_via_proxy`.
@@ -462,13 +692,18 @@ enum RawExchangeError {
 /// The connection comes from the keep-alive pool (`upstream_pool`) when one is idle
 /// for this exact target, otherwise it is established here. TLS goes on before any
 /// request byte is written, so a pooled connection is always a complete TLS session.
-async fn send_raw_request(
+async fn send_raw_request_tracked(
     uri: &http::Uri,
     method: &http::Method,
     headers: &http::HeaderMap,
     original_cases: &OriginalHeaderCases,
     body: &[u8],
     proxy_url: Option<&str>,
+    tracker: Option<(
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    )>,
 ) -> Result<ProxyResponse, RawExchangeError> {
     let scheme = uri.scheme_str().unwrap_or("https");
     let host = uri
@@ -486,18 +721,23 @@ async fn send_raw_request(
 
     // Build raw HTTP request bytes
     let raw = build_raw_request(method, path_and_query, headers, original_cases, body);
+    let header_len = raw.len().saturating_sub(body.len()) as u64;
+    let body_len = body.len() as u64;
 
     // Write the bytes over an idle connection to the same target when the pool has a
     // usable one, otherwise over a connection established here — direct, or through an
     // HTTP CONNECT proxy.
     let key = PoolKey::new(scheme, host, port, proxy_url);
-    exchange_raw_request(
+    exchange_raw_request_tracked(
         &UpstreamPool::global(),
         &key,
         RawRequest {
             bytes: &raw,
             connection_close: upstream_pool::connection_forbids_reuse(headers),
         },
+        header_len,
+        body_len,
+        tracker,
         method,
         proxy_url.is_none(),
         async {
@@ -523,6 +763,7 @@ async fn send_raw_request(
     .await
 }
 
+#[cfg(test)]
 async fn exchange_raw_request(
     pool: &UpstreamPool,
     key: &PoolKey,
@@ -531,9 +772,52 @@ async fn exchange_raw_request(
     direct: bool,
     connect: impl Future<Output = Result<PooledStream, ProxyError>>,
 ) -> Result<ProxyResponse, RawExchangeError> {
+    let body_len = request.bytes.len() as u64;
+    exchange_raw_request_tracked(pool, key, request, 0, body_len, None, method, direct, connect).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn exchange_raw_request_tracked(
+    pool: &UpstreamPool,
+    key: &PoolKey,
+    request: RawRequest<'_>,
+    header_len: u64,
+    body_len: u64,
+    tracker: Option<(
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    )>,
+    method: &http::Method,
+    direct: bool,
+    connect: impl Future<Output = Result<PooledStream, ProxyError>>,
+) -> Result<ProxyResponse, RawExchangeError> {
+    let progress = tracker.as_ref().map(|(ctr, _, pre)| upstream_pool::RawWriteProgress {
+        header_len,
+        body_len,
+        body_written: ctr.clone(),
+        pre_send: pre.clone(),
+    });
+    let archive_stale_attempt = || {
+        if let Some((ref ctr, ref stale_ctr, ref pre)) = tracker {
+            let prev = ctr.swap(0, std::sync::atomic::Ordering::Relaxed);
+            if prev > 0 {
+                stale_ctr.fetch_add(prev, std::sync::atomic::Ordering::Relaxed);
+            }
+            pre.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
     let fresh_error = if let Taken::Idle(stream) = pool.take(key) {
         log::debug!("[UpstreamPool] upstream connection: reused idle connection");
-        let error = match upstream_pool::write_raw_request(pool, key, &request, stream).await {
+        let error = match upstream_pool::write_raw_request_tracked(
+            pool,
+            key,
+            &request,
+            stream,
+            progress.as_ref(),
+        )
+        .await
+        {
             Ok(io) => match do_hyper_response(io, method.clone()).await {
                 Ok(response) => return Ok(response),
                 Err(error) if direct => error,
@@ -543,6 +827,8 @@ async fn exchange_raw_request(
             Err(failure) => return Err(RawExchangeError::Final(failure.error)),
         };
         log::debug!("[UpstreamPool] retrying on a new raw connection: {error}");
+        // 复用连接失效准备重连：将旧连接已实时记录的正文字节转存到 stale_retry_counter，新连接从 0 重新记账
+        archive_stale_attempt();
         // For direct requests this replaces the existing hyper-util replay. A
         // failure here must not fall through to a third attempt. Through a proxy
         // we only get here if TCP did not accept any bytes of the failed write.
@@ -557,9 +843,15 @@ async fn exchange_raw_request(
     };
 
     let stream = connect.await.map_err(fresh_error)?;
-    let io = upstream_pool::write_raw_request(pool, key, &request, stream)
-        .await
-        .map_err(|failure| fresh_error(failure.error))?;
+    let io = upstream_pool::write_raw_request_tracked(
+        pool,
+        key,
+        &request,
+        stream,
+        progress.as_ref(),
+    )
+    .await
+    .map_err(|failure| fresh_error(failure.error))?;
     do_hyper_response(io, method.clone())
         .await
         .map_err(fresh_error)
@@ -838,6 +1130,16 @@ fn tls_root_store() -> &'static rustls::RootCertStore {
         // Native system certs (includes user-installed proxy CAs)
         let native = rustls_native_certs::load_native_certs();
         let (added, _errors) = root_store.add_parsable_certificates(native.certs);
+        // 仅测试构建加载本地 localhost 自签测试根证书（保持完整 TLS 校验开启，严禁影响生产包）
+        #[cfg(test)]
+        {
+            use rustls::pki_types::pem::PemObject;
+            if let Ok(cert) = rustls::pki_types::CertificateDer::from_pem_slice(
+                upstream_pool::test_support::TLS_TEST_CERT_PEM.as_bytes(),
+            ) {
+                let _ = root_store.add(cert);
+            }
+        }
         log::debug!("[HyperClient] TLS root store: webpki + {added} native certs");
         root_store
     })
@@ -2122,7 +2424,10 @@ mod tests {
         let mut req = http::Request::builder()
             .method(method)
             .uri(format!("http://127.0.0.1:{}/v1/messages", server.port()))
-            .body(http_body_util::Full::new(Bytes::from(body)))
+            .body(CountingBytesBody::new(
+                Bytes::from(body),
+                std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            ))
             .expect("fallback request builds");
         *req.headers_mut() = headers;
         *req.extensions_mut() = extensions;

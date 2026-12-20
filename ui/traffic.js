@@ -7,6 +7,7 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
   let rankTab = "session";
   let showAdvanced = false;
   let showCapabilities = true;
+  let expandedReqId = "";
   let saving = false;
 
   // 图片画质预览对比状态（纯内存，不修改本地源文件）
@@ -47,6 +48,60 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
     gzip: "Gzip 压缩",
     zstd: "Zstd 压缩",
   };
+
+  const certaintyLabels = {
+    confirmed: "实测确认",
+    transport_delivered: "传输层已交付",
+    estimated: "估算",
+    unknown: "未知",
+  };
+
+  const attemptKindLabels = {
+    primary: "首发",
+    file_upload: "文件首传",
+    compat_fallback: "兼容回退",
+    failover: "跨线切换",
+    cancelled_partial: "取消",
+  };
+
+  const errorClassLabels = {
+    dns_failed: "DNS 失败",
+    tcp_connect_failed: "TCP 建连失败",
+    tls_handshake_failed: "TLS 握手失败",
+    tls_cert_failed: "TLS 证书校验失败",
+    connect_timeout: "建连超时",
+    upload_interrupted: "上传途中断流",
+    response_timeout: "等待响应超时",
+    sse_stream_interrupted: "SSE 断流",
+    upstream_http_400: "上游 HTTP 400",
+    upstream_processing_400: "上游 400 处理失败",
+    upstream_auth_failed: "上游鉴权失败",
+    upstream_rate_limited: "上游限流 429",
+    upstream_http_5xx: "上游 5xx",
+    proxy_html_error_page: "网关 HTML 错误页",
+    client_cancelled: "客户端取消",
+    network_state_changed: "网络状态变化",
+  };
+
+  function fmtCertainty(cert) {
+    return certaintyLabels[cert] || "估算";
+  }
+
+  function fmtSource(src, status) {
+    if (src === "local_transport") return `本地 ${status || 502}`;
+    if (src === "upstream_http") return `上游 HTTP ${status || "—"}`;
+    if (src === "client") return "客户端取消";
+    return status ? `HTTP ${status}` : "—";
+  }
+
+  function fmtTiming(r) {
+    const parts = [];
+    if (r.ttfbMs !== null && r.ttfbMs !== undefined) parts.push(`TTFB ${r.ttfbMs}ms`);
+    if (r.firstTokenMs !== null && r.firstTokenMs !== undefined) parts.push(`TTFT ${r.firstTokenMs}ms`);
+    else if (r.outcome === "succeeded") parts.push("TTFT 未知");
+    if (r.latencyMs) parts.push(`总 ${r.latencyMs}ms`);
+    return parts.join(" · ");
+  }
 
   function fmtBytes(bytes) {
     if (bytes === null || bytes === undefined) return "—";
@@ -296,14 +351,29 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
         </div>
         <div class="hero-main">${fmtBytes(s.wireUploadBytes)} <small class="hero-inline-sub">下载 ${fmtBytes(s.wireDownloadBytes)}</small></div>
         <div class="hero-breakdown">
+          <span title="完整发送并收到上游响应，或确认发前失败计 0 B">实测上传 <b>${fmtBytes(s.confirmedUploadBytes ?? s.wireUploadBytes)}</b></span>
+          <span title="上传途中断流已交付传输层的字节，或旧版失败估算记录">估算上传 <b>${fmtBytes(s.estimatedUploadBytes || 0)}</b></span>
+          ${(s.unknownUploadRequests || 0) > 0 ? `<span class="warn">未知上传 <b>${s.unknownUploadRequests} 次</b></span>` : ""}
           <span>原始基准 <b>${fmtBytes(s.successRawUploadBytes ?? s.rawUploadBytes)}</b></span>
-          <span>首发 <b>${fmtBytes(s.wirePrimaryUploadBytes)}</b></span>
           <span>文件首传 <b>${fmtBytes(s.filesUploadBytes || 0)}</b></span>
-          <span>重试 <b>${fmtBytes(s.retryExtraBytes || 0)}</b></span>
-          <span>失败 <b>${fmtBytes(s.failedUploadBytes || 0)}</b></span>
-          <span class="${netSaved > 0 ? "good" : (netSaved < 0 ? "warn" : "")}">净节省 <b>${fmtSignedBytes(s.savedRatio === null ? null : netSaved)}</b></span>
+          <span>重试额外 <b>${fmtBytes(s.retryExtraBytes || 0)}</b>（${s.internalRetries ?? s.retryCount ?? 0} 次）</span>
+          <span class="${netSaved > 0 ? "good" : (netSaved < 0 ? "warn" : "")}">有效净省 <b>${fmtSignedBytes(s.savedRatio === null ? null : netSaved)}</b></span>
         </div>
         <div class="hero-est-note">TCP/TLS 估算（+4%，单独标注）：<strong>${fmtBytes(s.estimatedTcpTlsTotalBytes)}</strong></div>
+        <details class="hero-diag-details">
+          <summary>异常阶段与统计准确性说明${((s.networkConnectFailures || 0) + (s.midUploadFailures || 0) + (s.upstreamHttpErrors || 0) + (s.sseInterruptions || 0)) > 0 ? ` · 建连失败 ${s.networkConnectFailures || 0} / 上传断流 ${s.midUploadFailures || 0} / 上游错 ${s.upstreamHttpErrors || 0}` : ""}</summary>
+          <div class="hero-diag-grid">
+            <span>网络连接失败 <b>${s.networkConnectFailures || 0}</b></span>
+            <span>发前失败(0B) <b>${s.preSendFailures || 0}</b></span>
+            <span>上传断流 <b>${s.midUploadFailures || 0}</b></span>
+            <span>上游 HTTP 错 <b>${s.upstreamHttpErrors || 0}</b></span>
+            <span>SSE 断流 <b>${s.sseInterruptions || 0}</b></span>
+            <span>内部重试 <b>${s.internalRetries ?? s.retryCount ?? 0}</b></span>
+            <span>未知上传请求 <b>${s.unknownUploadRequests || 0}</b></span>
+            ${(s.legacyEstimatedFailedRows || 0) > 0 ? `<span class="warn">旧版估算失败 <b>${s.legacyEstimatedFailedRows}</b></span>` : ""}
+          </div>
+          <p class="hero-accuracy-note">${html(s.accuracyNote || "建连或请求体发送前失败严格计 0 B；中途断流反映本地客户端已交付给传输层的字节，与对端网卡实收可能存在缓冲差异。")}</p>
+        </details>
       </article>
 
       <article class="traffic-hero-card">
@@ -317,10 +387,11 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
           <strong>本地缓存命中</strong>（免重复编码，非网络少发）：${c.imageHits || 0}/${c.imageLookups || 0}（${hitRate}，占内存 ${fmtBytes(c.imageMemoryBytes)}）
         </div>
         ${fb ? `<div class="hero-fallback">
-          <strong>最近回退/错误追踪</strong>（${html(fb.providerName || "—")} · ${fb.attemptCount || 1} 次尝试）<br>
+          <strong>最近异常/回退追踪</strong>（${html(fb.providerName || "—")} · ${fb.attemptCount || 1} 次尝试${fb.failureStageLabel ? ` · 阶段：${html(fb.failureStageLabel)}` : ""}）<br>
+          <span>来源：<b>${html(fmtSource(fb.errorSource, fb.finalStatus))}</b></span> ·
+          <span>上传：<b>${fb.totalUploadBytes === 0 && (fb.preparedUploadBytes || 0) > 0 ? `0 B（未发出请求体）` : fmtBytes(fb.totalUploadBytes ?? 0)}</b>（${html(fmtCertainty(fb.uploadCertainty))}）</span><br>
           <span>首次错误：${html(fb.firstError || "—")}</span> ·
-          <span>回退原因：${html(fb.lastFallbackReason || "—")}</span> ·
-          <span>最终结果：<b>HTTP ${fb.finalStatus ?? "—"} (${html(fb.finalOutcome || "—")})</b></span>
+          <span>最终结果：<b>${html(fb.finalOutcome || "—")}</b></span>
         </div>` : `<div class="hero-fallback clean">当前范围内无回退或失败错误记录，线路运行平稳。</div>`}
       </article>
     </section>`;
@@ -437,13 +508,15 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
       <div class="traffic-trend-chart" style="--cols:${cols}">
         ${list.map((b, idx) => {
           const label = String(b.label || b.bucket || "");
+          const windowLabel = String(b.windowLabel || label);
           const wire = (b.wireUploadBytes || 0) + (b.wireDownloadBytes || 0);
           const netSaved = b.netSavedBytes ?? b.savedBytes ?? 0;
           const saved = Math.max(0, netSaved);
           const wireH = wire > 0 ? Math.max(3, Math.round((wire / maxVal) * 88)) : 0;
           const savedH = saved > 0 ? Math.max(2, Math.round((saved / maxVal) * 88)) : 0;
           const showLabel = idx % step === 0 || idx === cols - 1;
-          const tip = `${label} · 实传 ${fmtBytes(wire)} · 净省 ${fmtSignedBytes(netSaved)} · ${b.requests} 次`;
+          const failTxt = b.failedRequests ? ` · 失败 ${b.failedRequests} 次` : "";
+          const tip = `${windowLabel} · 实传 ${fmtBytes(wire)} · 净省 ${fmtSignedBytes(netSaved)} · ${b.requests} 次${failTxt}`;
           return `<div class="traffic-bar-col" title="${attr(tip)}">
             <div class="traffic-bar-stack">
               ${savedH ? `<div class="traffic-bar-saved" style="height:${savedH}px"></div>` : ""}
@@ -456,7 +529,8 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
       <div class="traffic-legend">
         <span><i class="wire"></i>实际网络传输（上传 + 下载）</span>
         <span><i class="saved"></i>成功请求净节省上传流量</span>
-      </div>`;
+      </div>
+      ${trendRange === "24h" && stats?.trend24hMeta?.description ? `<div class="traffic-trend-note">${html(stats.trend24hMeta.description)}</div>` : ""}`;
   }
 
   function renderRankings() {
@@ -497,10 +571,12 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
     }
     return `<div class="traffic-table-wrap"><table class="traffic-table">
       <thead><tr>
-        <th>时间</th><th>应用 / 线路 / 模型</th><th>原始基准</th><th>实际发送（含首传/重试）</th><th>下载</th><th>图片 / 重复</th><th>优化与结果</th>
+        <th>时间</th><th>应用 / 线路 / 模型</th><th>原始基准</th><th>实际上传（确定性）</th><th>下载</th><th>图片 / 重复</th><th>阶段、优化与结果</th>
       </tr></thead>
       <tbody>
-        ${rows.map((r) => {
+        ${rows.map((r, idx) => {
+          const rowKey = String(r.requestId || `${r.time}-${idx}`);
+          const isOpen = expandedReqId === rowKey;
           const ts = new Date(r.time * 1000).toLocaleTimeString("zh-CN", { hour12: false });
           const tags = [];
           if (r.incrementalUsed) tags.push('<span class="traffic-tag good">增量上下文</span>');
@@ -508,24 +584,83 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
           if (r.rawImageBytes > r.optimizedImageBytes && r.optimizedImageBytes > 0) tags.push('<span class="traffic-tag accent">图片优化</span>');
           if (r.wireEncoding && r.wireEncoding !== "identity") tags.push(`<span class="traffic-tag accent">${html(r.wireEncoding)}</span>`);
           if (r.filesUploadBytes > 0) tags.push(`<span class="traffic-tag">首传 ${fmtBytes(r.filesUploadBytes)}</span>`);
-          if (r.retryExtraBytes > 0) tags.push(`<span class="traffic-tag warn">重试 +${fmtBytes(r.retryExtraBytes)}</span>`);
+          if (r.retryExtraBytes > 0 || r.retryCount > 0) tags.push(`<span class="traffic-tag warn">重试 ${r.retryCount || 1}次</span>`);
+          if (r.errorClass && errorClassLabels[r.errorClass]) {
+            const tone = r.errorClass === "upstream_processing_400" ? "warn" : "danger";
+            tags.push(`<span class="traffic-tag ${tone}">${html(errorClassLabels[r.errorClass])}</span>`);
+          } else if (r.failureStageLabel) {
+            tags.push(`<span class="traffic-tag danger">${html(r.failureStageLabel)}</span>`);
+          }
           if (r.outcome === "failed") tags.push('<span class="traffic-tag danger">失败</span>');
           else if (r.outcome === "cancelled") tags.push('<span class="traffic-tag warn">已取消</span>');
-          if (r.partialEstimated) tags.push('<span class="traffic-tag warn">部分估算</span>');
+          if (r.legacyEstimatedFailure) tags.push('<span class="traffic-tag warn">旧版估算</span>');
+          else if (r.uploadCertainty === "transport_delivered") tags.push('<span class="traffic-tag warn">传输层已交付</span>');
+          else if (r.uploadCertainty === "unknown") tags.push('<span class="traffic-tag warn">上传未知</span>');
+          else if (r.partialEstimated) tags.push('<span class="traffic-tag warn">部分估算</span>');
           if (r.legacyIncomplete) tags.push('<span class="traffic-tag">旧日志</span>');
           if (!tags.length) tags.push(`<span class="traffic-tag">${html(r.optimizationMode)}</span>`);
+
           const sentTotal = r.totalUploadBytes ?? ((r.wireRequestBytes || 0) + (r.filesUploadBytes || 0) + (r.retryExtraBytes || 0));
+          const preparedTotal = r.preparedUploadBytes ?? sentTotal;
           const netSaved = r.netSavedBytes ?? r.savedBytes ?? 0;
           const isFailed = r.outcome === "failed" || r.outcome === "cancelled";
-          return `<tr>
+          const certLabel = fmtCertainty(r.uploadCertainty || (r.partialEstimated ? "estimated" : "confirmed"));
+          const timingText = fmtTiming(r);
+          const sentSub = isFailed
+            ? (sentTotal === 0 && preparedTotal > 0
+                ? `<br><small class="good">未发出正文（准备 ${fmtBytes(preparedTotal)}）</small>`
+                : `<br><small class="warn">${html(certLabel)} · 失败不计正节省</small>`)
+            : (netSaved > 0
+                ? `<br><small class="good">${html(certLabel)} · 净省 ${fmtBytes(netSaved)}</small>`
+                : (netSaved < 0
+                    ? `<br><small class="warn">${html(certLabel)} · 净增 ${fmtBytes(Math.abs(netSaved))}</small>`
+                    : `<br><small class="muted">${html(certLabel)}</small>`));
+
+          const attempts = Array.isArray(r.attempts) ? r.attempts : [];
+          const activeOpts = [];
+          if (r.incrementalUsed) activeOpts.push("增量上下文");
+          if (r.filesApiUsed) activeOpts.push("同源 Files API");
+          if (r.wireEncoding && r.wireEncoding !== "identity") activeOpts.push(`传输压缩(${r.wireEncoding})`);
+          if (r.rawImageBytes > r.optimizedImageBytes && r.optimizedImageBytes > 0) activeOpts.push("图片优化");
+          if (!activeOpts.length) activeOpts.push("无改写/透传");
+
+          const detailRow = isOpen ? `<tr class="traffic-detail-row"><td colspan="7">
+            <div class="traffic-detail-box">
+              <div class="detail-meta-strip">
+                <span>线路：<b>${html(r.providerName || "—")}</b>（${html(r.protocol || "—")}）</span>
+                <span>结果来源：<b>${html(fmtSource(r.errorSource, r.status))}</b></span>
+                <span>失败阶段：<b>${html(r.failureStageLabel || (isFailed ? "未细分" : "无"))}</b></span>
+                <span>是否实际上传：<b>${sentTotal > 0 ? `是（${fmtBytes(sentTotal)} / ${html(certLabel)}）` : `否（0 B，准备 ${fmtBytes(preparedTotal)}）`}</b></span>
+                <span>重试/切线：<b>${r.retryCount > 0 ? `是（${r.retryCount} 次，额外 ${fmtBytes(r.retryExtraBytes || 0)}）` : "否"}</b></span>
+                <span>生效优化：<b>${html(activeOpts.join(" + "))}</b></span>
+              </div>
+              ${r.legacyEstimatedFailure ? '<div class="detail-legacy-note">此记录由 V3.0.0 写入并标记为估算；V3.0.1 保留原记录不伪造还原，新产生的建连失败已精确计为 0 B。</div>' : ""}
+              ${attempts.length ? `<div class="detail-attempts">
+                ${attempts.map((a) => {
+                  const kindName = attemptKindLabels[a.kind] || a.kind;
+                  const stageName = a.failureStageLabel || (a.status >= 200 && a.status < 300 ? "正常完成" : (a.status ? `HTTP ${a.status}` : "传输阶段"));
+                  const aCert = fmtCertainty(a.uploadCertainty || (a.isEstimated ? "estimated" : "confirmed"));
+                  return `<div class="detail-attempt-item">
+                    <code>#${a.attemptIndex} ${html(kindName)}</code>
+                    <span>阶段：<b>${html(stageName)}</b></span>
+                    <span>上传：<code>${fmtBytes(a.wireUploadBytes)}</code> / 准备 <code>${fmtBytes(a.preparedUploadBytes ?? a.wireUploadBytes)}</code>（${html(aCert)}）</span>
+                    <span>响应：<code>${html(fmtSource(a.errorSource, a.status))}</code></span>
+                    ${a.errorSummary ? `<span class="detail-err">${html(a.errorSummary)}</span>` : ""}
+                  </div>`;
+                }).join("")}
+              </div>` : '<div class="muted" style="font-size:11px">无多段尝试明细（旧版日志或单次直发）。</div>'}
+            </div>
+          </td></tr>` : "";
+
+          return `<tr class="traffic-row-toggle ${isOpen ? "expanded" : ""}" data-traffic-row="${attr(rowKey)}" title="点击展开/收起阶段与尝试明细">
             <td><code>${ts}</code></td>
-            <td><strong>${html(apps[r.app] || r.app)}</strong> · ${html(r.providerName)}<br><small class="muted">${html(r.model || "—")} · HTTP ${r.status}</small></td>
+            <td><strong>${html(apps[r.app] || r.app)}</strong> · ${html(r.providerName)}<br><small class="muted">${html(r.model || "—")} · ${html(fmtSource(r.errorSource, r.status))}${timingText ? ` · ${html(timingText)}` : ""}</small></td>
             <td><code>${fmtBytes(r.rawRequestBytes)}</code></td>
-            <td><code>${fmtBytes(sentTotal)}</code>${isFailed ? '<br><small class="warn">失败不计正节省</small>' : (netSaved > 0 ? `<br><small class="good">净省 ${fmtBytes(netSaved)}</small>` : (netSaved < 0 ? `<br><small class="warn">净增 ${fmtBytes(Math.abs(netSaved))}</small>` : ""))}</td>
+            <td><code>${r.uploadCertainty === "unknown" ? "未知" : fmtBytes(sentTotal)}</code>${sentSub}</td>
             <td><code>${fmtBytes(r.responseBytes)}</code></td>
             <td>${r.imageCount ? `${r.imageCount} 张 / 重复 ${r.duplicateImageCount}` : '<span class="muted">—</span>'}</td>
             <td><div class="traffic-tags">${tags.join("")}</div></td>
-          </tr>`;
+          </tr>${detailRow}`;
         }).join("")}
       </tbody>
     </table></div>`;
@@ -651,6 +786,13 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
   }
 
   function handleClick(target) {
+    const rowToggle = target.closest("[data-traffic-row]");
+    if (rowToggle) {
+      const key = rowToggle.dataset.trafficRow || "";
+      expandedReqId = expandedReqId === key ? "" : key;
+      render();
+      return true;
+    }
     const rangeBtn = target.closest("[data-traffic-range]");
     if (rangeBtn) {
       range = rangeBtn.dataset.trafficRange || "today";

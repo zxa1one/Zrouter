@@ -219,6 +219,7 @@ fn test_forwarder(
         traffic_acc: std::sync::Mutex::new(None),
         traffic_budget: std::sync::Mutex::new(None),
         last_retry_after: std::sync::Mutex::new(None),
+        last_network_fault: std::sync::Mutex::new(None),
     }
 }
 

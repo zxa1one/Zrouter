@@ -513,6 +513,88 @@
   overflow-wrap: anywhere;
 }
 
+.hero-diag-details {
+  font-size: 10.8px;
+  color: var(--muted);
+  border-radius: 8px;
+  background: var(--surface-soft);
+  padding: 5px 8px;
+}
+.hero-diag-details summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--ink);
+  user-select: none;
+}
+.hero-diag-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-top: 6px;
+}
+.hero-diag-grid b {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--ink);
+}
+.hero-diag-grid .warn,
+.hero-diag-grid .warn b { color: var(--amber-ink); }
+.hero-accuracy-note {
+  margin: 6px 0 0;
+  line-height: 1.45;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.traffic-trend-note {
+  margin-top: 5px;
+  font-size: 10.5px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.traffic-row-toggle { cursor: pointer; }
+.traffic-row-toggle:hover td { background: var(--surface-soft); }
+.traffic-row-toggle.expanded td { background: var(--orange-tint); }
+.traffic-detail-row td {
+  white-space: normal;
+  padding: 0;
+  background: var(--surface-soft);
+}
+.traffic-detail-box {
+  padding: 9px 12px;
+  display: grid;
+  gap: 7px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.detail-meta-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+}
+.detail-meta-strip b { color: var(--ink); }
+.detail-legacy-note {
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--warn-surface);
+  color: var(--amber-ink);
+}
+.detail-attempts {
+  display: grid;
+  gap: 4px;
+}
+.detail-attempt-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--paper);
+  border: 1px solid var(--line-subtle);
+}
+.detail-attempt-item code { font-size: 10.5px; color: var(--ink); }
+.detail-attempt-item .detail-err { color: var(--amber-ink); overflow-wrap: anywhere; }
+
 :root[data-theme=dark] .traffic-hero-card,
 :root[data-theme=dark] .traffic-preview-card {
   background: rgba(15, 25, 48, .74);
@@ -527,6 +609,8 @@
   border-color: var(--accent-line);
 }
 :root[data-theme=dark] .traffic-table th { background: #111b33; }
+:root[data-theme=dark] .traffic-detail-row td { background: rgba(15, 25, 48, .62); }
+:root[data-theme=dark] .detail-attempt-item { background: rgba(10, 18, 36, .85); }
 :root[data-theme=dark] .preview-file-btn { background: rgba(15, 25, 48, .9); }
 :root[data-theme=dark] .traffic-tag.danger { background: rgba(239, 68, 68, .22); color: #fca5a5; }
 :root[data-theme=dark] .traffic-rank-sub .danger { color: #fca5a5; }

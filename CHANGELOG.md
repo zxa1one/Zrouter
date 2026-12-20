@@ -2,6 +2,68 @@
 
 本文件记录 Zrouter 各正式版本的核心变更、兼容性说明以及升级/回滚指引。
 
+## V3.0.1（包版本 `3.0.1`）
+
+### P0 关键修复
+
+1. **分阶段流式上传核算：修复失败请求整包高估与网络状态变化清零缺陷**
+   - 修复 V3.0.0 在 `send_upstream` 之前预记完整压缩请求体导致 DNS/TCP/TLS 建连失败仍被记入整包上传量的问题（对应 2026-12-20 12:20–12:25 真实网络故障：8 次成功 29.97 MiB + 1 次发送中断 + 9 次建连失败被高估为 67.65 MiB，同期 Clash 记录仅 30.07 MiB）。
+   - **解耦错误原因与发送阶段（发布前专项修复）**：将 `FailureStage::NetworkChanged` 移出 `is_before_body_send()` / `is_connect_stage()`，建立「可信非零交付计数优先保留」的核算优先级，修复上传途中或完整交付后发生 `network is unreachable` / `network changed` / `network is down` 等网络状态变化时已交付字节被误清零的问题，并同时保留原始网络变化原因与真实发生阶段（`body_upload` / `response_wait` / `network_changed`）。
+   - 为 `reqwest` 转发、`hyper_client` 原始套接字路径、`hyper-util` 回退路径（新增 16 KiB 定长 `CountingBytesBody`）以及同源 `/v1/files` 上传接入流式分块计数（显式保留 `Content-Length` 定长请求语义，不破坏网关兼容）。
+   - **原始明文 HTTP 实时分块写入计数（发布前第三轮修复）**：将 `upstream_pool::write_raw_request_tracked` 改为在明文 HTTP 层按 16 KiB 分块写入并在每次 `Ok(n)` 后实时同步更新共享正文进度（扣除 HTTP 请求头并夹紧至 `body_len`，绝不把 TLS 密文/record 头/握手字节误算作请求体），修复 Claude（`preserve_exact_header_case` 原始路径）在上传途中主动取消或触发首包/发送阻塞超时时因 `write_all` 未返回而被误记为 `0 B confirmed` / `connect_timeout` 的问题；同时覆盖新建连接与 keep-alive 复用连接（HTTP 与 HTTPS/TLS），避免复用重连丢账或重复累计。
+   - **全链路边界补全**：
+     - 上游提前返回非 `2xx` 错误（如 HTTP 413 / 401 / 403 / 429 / 502）且本地已有写入时，保守标记为 `transport_delivered`（不再过度标为 `confirmed`）；
+     - 新增 `SendCancelDropGuard` 与 `RequestForwarder::drop` 重试间隙兜底，捕获客户端在上传中途或重试间隙主动取消/异步任务 Drop，按已交付字节落库记录（`outcome = cancelled`，`failure_stage = client_cancelled`），防止 Claude/Codex/Gemini 已发流量静默漏算；
+     - 超时分类新增上传途中判断：`0 < delivered < prepared` 时归类为 `upload_interrupted` / `body_upload`（不再误判为 `connect_timeout` 或 `response_timeout`）；
+     - 复用空闲连接失效后底层透明重连时，单独记录旧连接已交付的 `stale_retry_body_bytes`，避免漏算或截断；并将 `optional_param_retry` 统一纳入 `send_upstream_with_traffic` 核算；
+     - 修正 `NetworkStateChanged` 与 `ClientCancelled` 的未观测分支：当 `is_connect = false`、`count_observed = false`、`streamed_bytes = 0` 且 `prepared > 0` 时严格标记 `unknown`，绝不伪造 `0 B confirmed`；保留保守重试预算预扣，不因统计修复放宽重试防护。
+
+2. **诊断与日志导出全路径隐私脱敏修复**
+   - 新增统一脱敏与报告内匿名关联模块（`proxy/traffic_optimizer/privacy.rs`），覆盖流量诊断 JSON、旧版数据库会话排行、`topSpender`、能力矩阵、尝试明细、告警列表、CSV 日志导出（`z_export_csv`）及模型鉴真报告导出（`authenticity::export`）。
+   - 修复 V3.0.0 旧版明文 `session_id` 在会话排行和导出中可能泄露的问题：统一归一化并替换为同报告内可关联且幂等的匿名句柄（`session_01`、`req_001`、`scope_01`、`provider_01`、`endpoint_01.redacted`）。
+   - 递归清洗嵌套 JSON 与字符串中的已识别 API Key、Authorization、Cookie、OAuth Token、JWT、URL 查询密钥、图片 Base64、提示词/模型回复原文、本地用户名与私人路径（macOS/Linux/Windows）及未清洗上游错误正文/HTML 页。
+
+### P1 网络稳定性、统计精度与测试可靠性升级
+
+3. **15+ 类细粒度网络与上游异常分类**
+   - 明确区分 Zrouter 本机生成的 502/504 与上游真实 HTTP 502/503/504、代理/网关 HTML 错误页，以及 DNS 解析、TCP 建连、TLS 握手、TLS 证书校验（兼容 macOS Security.framework / rustls / OpenSSL 与 Windows 错误文案）、建连超时、上传中断、等待响应超时、SSE 中断、HTTP 400、鉴权失败、限流、客户端取消与网络状态变化。
+   - 本机网络/连接层故障绝不触发 `gzip`、`zstd`、增量上下文或 `/v1/files` 的能力降级或冷却，诊断建议保持中性、基于证据。
+
+4. **连续本机网络故障保护与陈旧连接池自愈**
+   - 新增轻量级 `NetworkHealthGuard`：将本机短时断网/多供应商并发建连异常与单供应商自身熔断健康度分离，避免本机网络抖动误伤主线路健康状态。
+   - 连续本地建连失败时主动淘汰 `reqwest` 与 `UpstreamPool` 失效空闲连接池，并在单请求内施加受控短退避，不修改系统代理/Clash 配置、不关闭 TLS 校验、不调用付费模型接口探活，完整保留用户手动重试与切线能力。
+
+5. **HTTP 400 `upstream_error` 精准归类**
+   - 精准识别状态码为 HTTP 400 但正文声明 `code: "upstream_error"` 且无客户端参数/上下文超限/工具调用错误线索的网关包装异常，标记为 `upstream_processing_400`（「上游处理失败，具体原因未知，可尝试手动重试或切换备用线路」）。
+   - 保持 `NonRetryable`（不盲目自动重试）、不触发 `zstd`/`gzip` 降级、不触发线路熔断，原有业务参数 400 处理逻辑保持不变。
+
+6. **区分首字节延迟（TTFB）与真实首 Token 延迟（TTFT），统一重试后计时起点**
+   - 流式观测器分别记录 `ttfb_ms` 与真实 `first_token_ms`（TTFT），严格忽略 HTTP 响应头、SSE 心跳（`:`）、空事件、`response.created`、`message_start` 及仅含角色的 Chat 元数据帧。
+   - 覆盖 OpenAI Responses、Chat Completions、Claude Messages 与 Gemini Native 四协议的正文、推理内容及工具调用首个有效输出；重试后 `ttfb_ms` 与 `first_token_ms` 统一以成功那次尝试的发送时刻为起点（保证 `ttfb_ms <= first_token_ms <= latency_ms`），非流式或无法精确测量时记为 `NULL`（显示「未知」）。
+
+7. **修复滚动 24 小时趋势图与近 7 天统计口径**
+   - 将 V3.0.0 仅回溯 23 小时的问题修正为严格覆盖 `[now - 86400, now]` 的 24 个连续 1 小时桶（按 UTC 秒分桶避免夏令时重叠/跳变，按本地时区展示起止窗口，与「滚动 24 小时」汇总逐字节对齐）。
+   - 近 7 天趋势图补齐全部 7 个本地自然日空桶，正确处理跨天、跨月、跨年、空数据与失败请求计数。
+
+8. **前端冒烟测试稳定性加固**
+   - 为 `tests/appearance-smoke.cjs` 增加 90 秒全局看门狗超时、单次 CDP 命令 15 秒超时、HTTP 连接强制回收、`SIGTERM -> SIGKILL` Chrome 清理与信号钩子，防止偶发挂起或残留测试浏览器进程。
+
+### P2 流量监控与诊断界面完善
+
+8. **保持原有设计风格的无侵入增强**
+   - 核心指标卡补充实测上传 / 估算上传 / 未知上传请求数、文件首传开销、重试额外开销与有效净节省，并提供折叠展开的故障阶段分布与统计准确性说明。
+   - 最近异常追踪与最近请求明细支持点击展开查看：本机传输 vs 上游 HTTP 故障来源、失败阶段、准备发送 vs 实际交付字节、可信度标签、TTFB/TTFT 对比及逐次尝试记录。
+   - 同步修正 `route_desktop/traffic.rs` 当前线路查询统一经 `mode::current::provider_for(..., Purpose::InUse)` 获取。
+
+### 数据库兼容性与升级/回滚说明
+
+- **事务化幂等迁移（`schema_version = 3`）**：向 `zrouter_traffic_logs` 新增 10 列、向 `zrouter_traffic_attempts` 新增 8 列；完整保留原有供应商配置、密钥、模型目录、鉴真历史及所有历史流量日志。
+- **诚实处理历史估算行**：V3.0.0 写入的 `partial_estimated=1` 失败记录不会被篡改或伪造清零，而在统计中诚实归入「估算上传」并标注为 V3.0.0 历史估算行；V3.0.1 新产生的建连失败记录精确计为 0 B。
+- **从 V3.0.0 升级**：断开接管 -> 退出旧版 -> 备份 `~/.zrouter/cc-switch.db`（`cp ~/.zrouter/cc-switch.db ~/.zrouter/cc-switch.db.v3.0.0.bak`）-> 安装并启动 V3.0.1。
+- **回滚**：仅停用流量优化可在「流量监控与优化」切回 **「原始模式」**；完整回退 V3.0.0 时先断开接管退出应用，替换回 V3.0.0 应用并恢复 `cc-switch.db.v3.0.0.bak`（同时清理 `.db-wal` / `.db-shm`）。
+
+---
+
 ## V3.0.0（包版本 `3.0.0`）
 
 ### 核心新增与改进

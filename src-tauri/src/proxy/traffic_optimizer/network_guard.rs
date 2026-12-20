@@ -791,12 +791,26 @@ fn classify_transport_chain(
         || lower.contains("bad_certificate")
         || lower.contains("self-signed")
         || lower.contains("self signed")
+        // Windows Schannel 证书校验 HRESULT（兼容中英文 Windows 本地化错误文本）
+        || lower.contains("-2146893019") // SEC_E_UNTRUSTED_ROOT (0x80090325)
+        || lower.contains("0x80090325")
+        || lower.contains("-2146893022") // SEC_E_WRONG_PRINCIPAL (0x80090322)
+        || lower.contains("0x80090322")
+        || lower.contains("-2146893016") // SEC_E_CERT_EXPIRED (0x80090328)
+        || lower.contains("0x80090328")
+        || lower.contains("-2146893017") // SEC_E_CERT_UNKNOWN (0x80090327)
+        || lower.contains("0x80090327")
+        || lower.contains("-2146762487") // CERT_E_UNTRUSTEDROOT
+        || lower.contains("-2146762495") // CERT_E_EXPIRED
+        || lower.contains("-2146762481") // CERT_E_CN_NO_MATCH
+        || lower.contains("-2146762486") // CERT_E_CHAINING
     {
         return DetailedNetworkClass::TlsCertFailed;
     }
     if lower.contains("tls")
         || lower.contains("handshake")
         || lower.contains("ssl")
+        || lower.contains("schannel")
         || lower.contains("unexpected eof without close_notify")
         || lower.contains("record overflow")
         || lower.contains("bad record mac")
@@ -813,6 +827,21 @@ fn classify_transport_chain(
         || lower.contains("peer is incompatible")
         || lower.contains("protocolversion")
         || lower.contains("unrecognizedname")
+        // Windows Schannel TLS 握手与记录解析错误（兼容中英文 Windows 本地化错误文本）
+        || lower.contains("the token supplied to the function is invalid")
+        || lower.contains("the message received was unexpected or badly formatted")
+        || lower.contains("do not possess a common algorithm")
+        || lower.contains("the specified data could not be decrypted")
+        || lower.contains("-2146893048") // SEC_E_INVALID_TOKEN (0x80090308)
+        || lower.contains("0x80090308")
+        || lower.contains("-2146893018") // SEC_E_ILLEGAL_MESSAGE (0x80090326)
+        || lower.contains("0x80090326")
+        || lower.contains("-2146893007") // SEC_E_ALGORITHM_MISMATCH (0x80090331)
+        || lower.contains("0x80090331")
+        || lower.contains("-2146893008") // SEC_E_DECRYPT_FAILURE (0x80090330)
+        || lower.contains("0x80090330")
+        || lower.contains("-2146893032") // SEC_E_INCOMPLETE_MESSAGE (0x80090318)
+        || lower.contains("0x80090318")
     {
         return DetailedNetworkClass::TlsHandshakeFailed;
     }

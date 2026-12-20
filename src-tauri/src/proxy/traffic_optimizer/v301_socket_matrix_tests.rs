@@ -2161,6 +2161,37 @@ fn v301_r3_unobserved_network_change_returns_unknown() {
     assert_eq!(tel_to.delivered_body_bytes, 1_200_000);
     assert_eq!(tel_to.failure_stage, FailureStage::BodyUpload);
     assert_eq!(tel_to.upload_certainty, UploadCertainty::TransportDelivered);
+
+    // Windows Schannel TLS 握手与证书错误（中英文 Windows 均需精确归类并记 0 B Confirmed）
+    for (msg, expected_cls, expected_stage) in [
+        (
+            "client error (Connect): The token supplied to the function is invalid (os error -2146893048)",
+            DetailedNetworkClass::TlsHandshakeFailed,
+            FailureStage::TlsHandshake,
+        ),
+        (
+            "client error (Connect): 提供给函数的令牌无效 (os error -2146893048)",
+            DetailedNetworkClass::TlsHandshakeFailed,
+            FailureStage::TlsHandshake,
+        ),
+        (
+            "client error (Connect): The message received was unexpected or badly formatted (os error -2146893018)",
+            DetailedNetworkClass::TlsHandshakeFailed,
+            FailureStage::TlsHandshake,
+        ),
+        (
+            "client error (Connect): 证书链是由不受信任的颁发机构颁发的 (os error -2146893019)",
+            DetailedNetworkClass::TlsCertFailed,
+            FailureStage::TlsCert,
+        ),
+    ] {
+        let e = ProxyError::ForwardFailed(msg.into());
+        let (cls, tel) = classify_hyper_transport_failure(&e, prepared, 0, true, 12);
+        assert_eq!(cls, expected_cls, "msg={msg}");
+        assert_eq!(tel.failure_stage, expected_stage, "msg={msg}");
+        assert_eq!(tel.delivered_body_bytes, 0, "msg={msg}");
+        assert_eq!(tel.upload_certainty, UploadCertainty::Confirmed, "msg={msg}");
+    }
 }
 
 /// 六、V3.0.1 Round 3 专项：Claude 真实 HTTP 复用连接（keep-alive pool）取消与阻塞超时测试。

@@ -270,6 +270,7 @@ pub(super) async fn resume_locked(state: &AppState) -> Result<(), String> {
             let app = client(&protocol)?;
             control::prepare_route(state, &app, &id, &prefs).await?;
             if lock.clients.contains_key(&protocol) {
+                crate::proxy::codex_ws::select_for_attach(&state.db, &app, &id).await;
                 controller::enter_with_route(state, &app, false, Some(&id)).await?;
             }
             if lock

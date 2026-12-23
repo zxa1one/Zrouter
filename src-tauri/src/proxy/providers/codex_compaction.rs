@@ -393,7 +393,7 @@ where
 }
 
 #[derive(Default)]
-struct NativeCompactionState {
+pub(crate) struct NativeCompactionState {
     done_items: Vec<Value>,
     next_output_index: u64,
 }
@@ -410,29 +410,46 @@ impl NativeCompactionState {
             return passthrough();
         };
 
+        match self.convert_event(event) {
+            None => passthrough(),
+            Some(events) => events
+                .into_iter()
+                .map(|data| {
+                    let name = data["type"]
+                        .as_str()
+                        .unwrap_or("response.failed")
+                        .to_owned();
+                    response_event_with(&name, data)
+                })
+                .collect(),
+        }
+    }
+
+    // 两种传输共用同一个摘要状态机。None 表示原事件不变。
+    pub(crate) fn convert_event(&mut self, event: Value) -> Option<Vec<Value>> {
         match event.get("type").and_then(Value::as_str) {
             Some("response.output_item.done") => {
                 if let Some(index) = event.get("output_index").and_then(Value::as_u64) {
-                    self.next_output_index = self.next_output_index.max(index + 1);
+                    self.next_output_index = self.next_output_index.max(index.saturating_add(1));
                 }
                 if let Some(item) = event.get("item") {
                     self.done_items.push(item.clone());
                 }
-                passthrough()
+                None
             }
-            Some("response.completed") => self.finish(event),
-            _ => passthrough(),
+            Some("response.completed") => Some(self.finish(event)),
+            _ => None,
         }
     }
 
-    fn finish(&mut self, event: Value) -> Vec<Bytes> {
+    fn finish(&mut self, event: Value) -> Vec<Value> {
         let mut response = event.get("response").cloned().unwrap_or_else(|| json!({}));
         let status = response
             .get("status")
             .and_then(Value::as_str)
             .unwrap_or("completed");
         if status == "incomplete" {
-            return vec![response_event("response.incomplete", response)];
+            return vec![json!({"type":"response.incomplete","response":response})];
         }
 
         let mut summary = summary_from_output_items(&self.done_items);
@@ -447,7 +464,7 @@ impl NativeCompactionState {
                 "type": "compaction_summary_empty",
                 "message": "Upstream returned no summary text for the compaction turn"
             });
-            return vec![response_event("response.failed", response)];
+            return vec![json!({"type":"response.failed","response":response})];
         }
 
         let item = compaction_output_item(&summary);
@@ -457,24 +474,20 @@ impl NativeCompactionState {
             .map(|output| output.len() as u64)
             .unwrap_or(0)
             .max(self.next_output_index);
-        let item_done = response_event_with(
-            "response.output_item.done",
-            json!({
-                "type": "response.output_item.done",
-                "output_index": output_index,
-                "item": item
-            }),
-        );
+        let item_done = json!({
+            "type": "response.output_item.done",
+            "output_index": output_index,
+            "item": item
+        });
         match response.get_mut("output").and_then(Value::as_array_mut) {
             Some(output) => output.push(item),
             None => response["output"] = json!([item]),
         }
-        vec![item_done, response_event("response.completed", response)]
+        vec![
+            item_done,
+            json!({"type":"response.completed","response":response}),
+        ]
     }
-}
-
-fn response_event(event: &str, response: Value) -> Bytes {
-    response_event_with(event, json!({ "type": event, "response": response }))
 }
 
 fn response_event_with(event: &str, data: Value) -> Bytes {

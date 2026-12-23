@@ -9,6 +9,10 @@ pub const REMOTE_FILES_RETENTION_NOTICE: &str =
 pub const DATA_SAVER_QUALITY_NOTICE: &str =
     "省流模式会将超出 1568px 的图片等比缩放，并对无透明通道的大图/照片启用高质量 JPEG 有损压缩（截图 Q85、照片 Q75），可能轻微柔化极小字号边缘；透明 PNG 自动保留透明通道，体积变大自动保留原图，绝不删图或改动本地源文件。";
 
+/// 超限分级图片压缩与已有摘要替代授权说明。
+pub const OVERSIZE_OPTIMIZATION_NOTICE: &str =
+    "仅当请求在无损优化后仍超出当前供应商已确认的请求体大小限制（如 64 MB）时才会触发。优先保留当前轮用户原图与最新图片，绝不删除历史文字、系统指令、代码、文档或工具调用结果；已有摘要替代仅复用上下文中已存在的可靠文字描述，绝不生成空占位符，也绝不调用额外付费接口。";
+
 /// 流量优化预设模式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -102,6 +106,12 @@ pub struct TrafficOptimizerConfig {
     pub large_request_retry_guard: bool,
     /// 单次逻辑请求全链路累计上传字节预算（MiB，0 表示按 max(2.5×原始正文, 32 MiB) 动态计算）
     pub max_retry_budget_mb: u64,
+    /// 智能无损超限保护（默认开启）：按供应商/账号/端点学习 413 上限，本地拦截重复超限请求，禁止反复上传必败大包
+    pub oversize_guard_enabled: bool,
+    /// 显式授权开关（默认 false）：仅在请求超出供应商实测大小限制时，允许对较早历史图片分级缩放与有损压缩（保留当前轮原图与最新图片）
+    pub allow_oversize_lossy_compression: bool,
+    /// 显式授权开关（默认 false）：仅在分级压缩后仍超限时，允许将较早历史图片替换为上下文中已存在的可靠文字摘要（绝不使用空占位符，不调用付费接口）
+    pub allow_oversize_summary_replacement: bool,
     /// 异常流量提醒配置
     pub alerts: TrafficAlertThresholds,
 }
@@ -122,6 +132,9 @@ impl Default for TrafficOptimizerConfig {
             body_compression: BodyCompressionMode::Auto,
             large_request_retry_guard: true,
             max_retry_budget_mb: 0,
+            oversize_guard_enabled: true,
+            allow_oversize_lossy_compression: false,
+            allow_oversize_summary_replacement: false,
             alerts: TrafficAlertThresholds::default(),
         }
     }
@@ -146,6 +159,9 @@ pub struct EffectiveTrafficPolicy {
     pub large_request_retry_guard: bool,
     pub large_request_threshold_bytes: usize,
     pub max_retry_budget_bytes: Option<u64>,
+    pub oversize_guard_enabled: bool,
+    pub allow_oversize_lossy_compression: bool,
+    pub allow_oversize_summary_replacement: bool,
 }
 
 impl TrafficOptimizerConfig {
@@ -202,6 +218,9 @@ impl TrafficOptimizerConfig {
                 large_request_retry_guard: false,
                 large_request_threshold_bytes: 10 * 1024 * 1024,
                 max_retry_budget_bytes: None,
+                oversize_guard_enabled: false,
+                allow_oversize_lossy_compression: false,
+                allow_oversize_summary_replacement: false,
             },
             TrafficMode::Smart => EffectiveTrafficPolicy {
                 mode: TrafficMode::Smart,
@@ -213,7 +232,8 @@ impl TrafficOptimizerConfig {
                     HashSet::new()
                 },
                 image_optimization: true,
-                // 智能模式默认保留原始分辨率与像素：不缩放、不开启有损 JPEG，仅无损优化与会话缓存
+                // 智能模式默认保留原始分辨率与像素：不缩放、不开启有损 JPEG，仅无损优化与会话缓存；
+                // 超限有损/摘要替代必须依赖用户显式授权开关，绝不静默丢画质。
                 allow_resize: false,
                 allow_lossy: false,
                 screenshot_jpeg_quality: 88,
@@ -223,6 +243,9 @@ impl TrafficOptimizerConfig {
                 large_request_retry_guard: true,
                 large_request_threshold_bytes: 10 * 1024 * 1024,
                 max_retry_budget_bytes,
+                oversize_guard_enabled: self.oversize_guard_enabled,
+                allow_oversize_lossy_compression: self.allow_oversize_lossy_compression,
+                allow_oversize_summary_replacement: self.allow_oversize_summary_replacement,
             },
             TrafficMode::DataSaver => EffectiveTrafficPolicy {
                 mode: TrafficMode::DataSaver,
@@ -243,6 +266,9 @@ impl TrafficOptimizerConfig {
                 large_request_retry_guard: true,
                 large_request_threshold_bytes: 5 * 1024 * 1024,
                 max_retry_budget_bytes,
+                oversize_guard_enabled: self.oversize_guard_enabled,
+                allow_oversize_lossy_compression: self.allow_oversize_lossy_compression,
+                allow_oversize_summary_replacement: self.allow_oversize_summary_replacement,
             },
             TrafficMode::Custom => {
                 let q = self.jpeg_quality.clamp(50, 95);
@@ -271,6 +297,9 @@ impl TrafficOptimizerConfig {
                     large_request_retry_guard: self.large_request_retry_guard,
                     large_request_threshold_bytes: 10 * 1024 * 1024,
                     max_retry_budget_bytes,
+                    oversize_guard_enabled: self.oversize_guard_enabled,
+                    allow_oversize_lossy_compression: self.allow_oversize_lossy_compression,
+                    allow_oversize_summary_replacement: self.allow_oversize_summary_replacement,
                 }
             }
         }
@@ -288,6 +317,17 @@ impl EffectiveTrafficPolicy {
             u8::from(self.allow_lossy),
             self.screenshot_jpeg_quality,
             self.photo_jpeg_quality
+        )
+    }
+
+    /// 用于超限拒绝缓存的策略指纹：任一超限授权开关或画质参数变更后自动重新评估
+    pub fn oversize_policy_key(&self) -> String {
+        format!(
+            "{}:guard={}:ov_lossy={}:ov_sum={}",
+            self.image_profile_key(),
+            u8::from(self.oversize_guard_enabled),
+            u8::from(self.allow_oversize_lossy_compression),
+            u8::from(self.allow_oversize_summary_replacement),
         )
     }
 

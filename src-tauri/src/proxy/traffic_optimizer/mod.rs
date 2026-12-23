@@ -15,6 +15,7 @@ pub mod incremental;
 pub mod network_guard;
 pub mod privacy;
 pub mod retry_budget;
+pub mod size_guard;
 pub mod stats;
 pub mod wire_compress;
 #[cfg(test)]
@@ -24,6 +25,10 @@ mod v301_audit_tests;
 #[cfg(test)]
 mod v301_socket_matrix_tests;
 #[cfg(test)]
+mod v304_oversize_tests;
+#[cfg(test)]
+mod v304_round2_tests;
+#[cfg(test)]
 mod v3_spec_tests;
 
 pub use capabilities::{
@@ -32,7 +37,8 @@ pub use capabilities::{
 #[cfg(test)]
 pub use config::TrafficMode;
 pub use config::{
-    TrafficOptimizerConfig, DATA_SAVER_QUALITY_NOTICE, REMOTE_FILES_RETENTION_NOTICE,
+    TrafficOptimizerConfig, DATA_SAVER_QUALITY_NOTICE, OVERSIZE_OPTIMIZATION_NOTICE,
+    REMOTE_FILES_RETENTION_NOTICE,
 };
 pub use image_opt::{preview_image_optimization, ImageOptCache, ImageOptimizationPreview};
 pub use incremental::{
@@ -156,6 +162,9 @@ pub struct TrafficOptimizer {
     pub incremental: IncrementalContextStore,
     pub capabilities: Arc<CapabilityRegistry>,
     pub network_guard: NetworkHealthGuard,
+    pub payload_limits: size_guard::PayloadLimitStore,
+    pub oversize_rejections: size_guard::OversizeRejectionCache,
+    pub response_provenance: size_guard::ResponseIdProvenance,
 }
 
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
@@ -188,11 +197,16 @@ impl TrafficOptimizer {
             incremental: IncrementalContextStore::default(),
             capabilities: Arc::new(CapabilityRegistry::default()),
             network_guard: NetworkHealthGuard::default(),
+            payload_limits: size_guard::PayloadLimitStore::default(),
+            oversize_rejections: size_guard::OversizeRejectionCache::default(),
+            response_provenance: size_guard::ResponseIdProvenance::default(),
         })
     }
 
     pub fn load_capabilities_from_db(&self, db: &Database) -> Result<(), String> {
-        self.capabilities.load_from_db(db)
+        self.capabilities.load_from_db(db)?;
+        self.payload_limits.load_from_db(db)?;
+        self.response_provenance.load_from_db(db)
     }
 
     pub fn config_snapshot(&self) -> TrafficOptimizerConfig {
@@ -213,6 +227,8 @@ impl TrafficOptimizer {
     pub fn clear_local_caches(&self) {
         self.images.clear();
         self.incremental.clear_local_caches();
+        self.oversize_rejections.clear();
+        self.response_provenance.clear();
     }
 
     pub fn cache_snapshot(&self) -> TrafficCacheSnapshot {

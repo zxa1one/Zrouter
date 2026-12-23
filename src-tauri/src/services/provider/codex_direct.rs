@@ -689,6 +689,11 @@ pub(crate) fn plan(
                 // compaction preference. Preserve the existing UI's OpenAI-name
                 // toggle and Codex's explicit override (including "unsupported").
                 let mut proxy_table = proxy_route_table(ROUTE_ID, base_url, false);
+                let trial = crate::proxy::codex_ws::selected().as_deref() == Some(route.id.as_str())
+                    && crate::proxy::codex_ws::endpoint_for(route).is_some();
+                if trial {
+                    proxy_table.insert("supports_websockets", toml_edit::value(true));
+                }
                 // 写完后盘上有登录时，改成和官方路由一样的写法（见 `Planned::openai_route`）。
                 // 行里写了内置 openai 表达不了的客户端设置时仍写 custom 表，统一会话历史开着时
                 // 本来就全在 custom 组。

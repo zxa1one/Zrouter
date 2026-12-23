@@ -345,13 +345,20 @@ function presentEnableError(error) {
 
 async function startRouting() {
   needsLine = undefined;
+  let switchedCodex = false;
   await change(async () => {
     try {
+      const codexSelected = Boolean(data.preferences?.selected?.codex);
+      const codexWasAttached = Boolean(data.clients.find((row) => row.id === "codex")?.attached);
       await invoke("z_enable", { useAvailablePort: false });
+      switchedCodex = codexSelected && !codexWasAttached;
     } catch (error) {
       presentEnableError(error);
     }
   });
+  if (switchedCodex) {
+    toast("已启用 Codex 路由（保留官方会话兼容）。若 Codex 正在运行，请重启或使用 codex resume 重新加载以生效。");
+  }
   if (needsLine && view === "dashboard" && scope === needsLine) {
     $("view").querySelector(".setup-action")?.focus();
   }
@@ -785,7 +792,10 @@ function clientsView() {
     <div class="cluster">
       ${action(row.protocol ? "编辑客户端" : "配置目录", "edit-client", row.id, { disabled: busy || row.attached })}
       ${action("接管差异预览", "preview", row.id, { disabled: busy })}
+      ${row.id === "codex" ? action(row.wsTrial ? "关闭长连接" : "开启长连接", "codex-trial", row.id, { disabled: busy || !row.attached || !row.activeId, title: "接管 Codex 后，可让同一次任务中的工具调用少传重复图片" }) : ""}
+      ${row.id === "codex" && row.wsTrial ? pill(row.wsConnected ? "长连接已建立" : "已开启 · 等待连接", row.wsConnected ? "good" : "") : ""}
       ${action("还原配置", "restore-client", row.id, { disabled: busy || (!row.attached && !row.pendingRecovery) })}
+      ${row.id === "codex" && row.wsTrial ? '<small class="muted">仅统计普通请求的逐次流量和费用。变更连接方式后请重开客户端。</small>' : ""}
       ${row.protocol ? action("删除客户端", "delete-client", row.id, { disabled: busy || row.attached }) : ""}
     </div></section>`).join("") + action("+ 添加新客户端", "new-client", "", { disabled: busy });
 }
@@ -1307,7 +1317,15 @@ window.addEventListener("zrouter-appearance", renderAppearance);
 renderAppearance();
 document.querySelectorAll("nav [data-view]").forEach((button) => button.addEventListener("click", () => setView(button.dataset.view)));
 $("enable").addEventListener("click", startRouting);
-$("disconnect").addEventListener("click", () => change(() => invoke("route_stop")));
+$("disconnect").addEventListener("click", () => {
+  const codexWasAttached = Boolean(data.clients.find((row) => row.id === "codex")?.attached);
+  change(async () => {
+    await invoke("route_stop");
+    if (codexWasAttached) {
+      toast("已恢复 Codex 官方直连配置。若 Codex 正在运行，请重启或用 codex resume 切回官方直连。");
+    }
+  });
+});
 $("dismiss-notice").addEventListener("click", () => notice(""));
 $("mascot-check").addEventListener("click", () => change(() => probeLines(null, null, true)));
 for (const id of ["close-dialog", "cancel-dialog"]) {
@@ -1464,6 +1482,17 @@ $("view").addEventListener("click", (event) => {
     case "preset": openLine(null, false, presets[id]); break;
     case "new-backup": openLine(null, true); break;
     case "edit-line": openLine(line); break;
+    case "codex-trial": {
+      const enabled = !clientRow.wsTrial;
+      const current = clientRow.activeId;
+      confirmDialog(enabled ? "开启 Codex 长连接" : "关闭 Codex 长连接",
+        enabled ? "智能模式下，兼容的单线路默认开启长连接。会临时更新 Codex 连接设置，请在任务结束后操作并完全重开 ChatGPT 或 Codex。支持续接时可少传历史图片，回退时可能重传。长连接不计入逐请求流量和费用统计。" : "将恢复普通连接，并记住关闭选择。请在任务结束后操作，随后完全重开 ChatGPT 或 Codex。",
+        enabled ? "开启" : "关闭", async () => {
+          await invoke("z_codex_trial", { enabled, id: current });
+          toast("已更新连接设置，请完全退出并重开 ChatGPT 或 Codex。");
+        });
+      break;
+    }
     case "new-client": openClient(); break;
     case "edit-client": openClient(clientRow); break;
     case "delete-line":

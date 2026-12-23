@@ -24,6 +24,16 @@ pub(super) struct Limits {
     requests_per_minute: Option<u32>,
 }
 
+// 透明传输不能按请求计费或限速。只要设置了限额就保留 HTTP 路径。
+pub(crate) fn unlimited(db: &Database) -> bool {
+    match db.get_setting(CONFIG_KEY) {
+        Ok(None) => true,
+        Ok(Some(raw)) => serde_json::from_str::<Limits>(&raw)
+            .is_ok_and(|v| v.daily_usd.is_none() && v.requests_per_minute.is_none()),
+        Err(_) => false,
+    }
+}
+
 impl Limits {
     pub(super) fn validate(&self) -> Result<(), String> {
         if let Some(raw) = &self.daily_usd {

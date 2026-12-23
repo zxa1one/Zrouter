@@ -3227,6 +3227,14 @@ impl RequestForwarder {
         let mut traffic_plain_bytes_for_fallback: Option<Vec<u8>> = None;
         let mut traffic_full_post_image_len: Option<u64> = None;
         let mut traffic_image_opt_saved: u64 = 0;
+        let mut traffic_auth_endpoint_scope: Option<String> = None;
+        let mut traffic_image_scope: Option<String> = None;
+        let mut traffic_session_reliable: bool = false;
+        let mut traffic_session_hash: Option<String> = None;
+        let mut traffic_request_fingerprint: Option<String> = None;
+        let mut traffic_oversize_rescue_body: Option<Value> = None;
+        let mut traffic_last_plain_len: u64 = 0;
+        let mut traffic_client_prev_response_id: Option<String> = None;
         let db_for_caps = self.router.database();
 
         let protocol_label = if let Some(fmt) = codex_upstream_format {
@@ -3269,16 +3277,124 @@ impl RequestForwarder {
                 let chain_key =
                     super::traffic_optimizer::build_chain_key(&scope, &resolved_session.id);
 
+                // 0a. 跨线路 previous_response_id 隔离：绝不把旧供应商签发或当前线已明确拒绝的响应 ID 发给新供应商
+                if let Some(prev_id) = filtered_body
+                    .get("previous_response_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    traffic_client_prev_response_id = Some(prev_id.to_owned());
+                    if opt
+                        .response_provenance
+                        .is_foreign(prev_id, &auth_endpoint_scope)
+                    {
+                        log::warn!(
+                            "[Traffic] 拦截来自旧线路的 previous_response_id ({})，未跨供应商转发至 {}",
+                            super::traffic_optimizer::mask_identifier(prev_id),
+                            provider.id
+                        );
+                        return Err(ProxyError::UpstreamError {
+                            status: 400,
+                            body: Some(
+                                super::traffic_optimizer::size_guard::build_foreign_prev_response_error_json(
+                                    prev_id,
+                                ),
+                            ),
+                        });
+                    }
+                }
+
+                // 0b. 计算原始请求内容指纹与会话哈希（纯哈希，不存正文/图片），并检查跨请求 413 拒绝缓存
+                let req_fingerprint =
+                    super::traffic_optimizer::size_guard::request_content_fingerprint(
+                        &filtered_body,
+                    );
+                let sess_hash = super::traffic_optimizer::size_guard::short_sha256_hex(
+                    resolved_session.id.as_bytes(),
+                    16,
+                );
+                if policy.oversize_guard_enabled {
+                    if let Some(known_limit) = opt.payload_limits.get(&auth_endpoint_scope) {
+                        let rej_key =
+                            super::traffic_optimizer::size_guard::OversizeRejectionKey {
+                                auth_endpoint_scope: auth_endpoint_scope.clone(),
+                                session_hash: sess_hash.clone(),
+                                request_fingerprint: req_fingerprint.clone(),
+                                policy_oversize_key: policy.oversize_policy_key(),
+                                limit_bytes: known_limit.limit_bytes,
+                            };
+                        if let Some(cached) = opt.oversize_rejections.check(&rej_key) {
+                            let msg =
+                                super::traffic_optimizer::size_guard::build_local_413_error_message(
+                                    &provider.name,
+                                    &known_limit,
+                                    cached.raw_request_bytes,
+                                    cached.post_opt_bytes,
+                                    cached.wire_bytes,
+                                    &policy,
+                                    true,
+                                );
+                            if let Ok(mut guard) = self.traffic_acc.lock() {
+                                if let Some(acc) = guard.as_mut() {
+                                    acc.provider_id = provider.id.clone();
+                                    acc.provider_name = provider.name.clone();
+                                    acc.auth_endpoint_scope = auth_endpoint_scope.clone();
+                                    acc.model = outbound_model.clone().unwrap_or_default();
+                                    acc.protocol = protocol_label.to_owned();
+                                    acc.optimization_mode = policy.mode.as_str().to_owned();
+                                    acc.lock_raw_baseline_once(cached.raw_request_bytes);
+                                    acc.optimized_request_bytes = cached.post_opt_bytes;
+                                    acc.record_local_oversize_block(
+                                        &provider.id,
+                                        cached.wire_bytes,
+                                        "HTTP 413: blocked duplicate oversized request locally",
+                                    );
+                                }
+                            }
+                            log::info!(
+                                "[Traffic] 命中本地跨请求 413 防重缓存（provider={}，第 {} 次拦截），0 B 发出",
+                                provider.id,
+                                cached.hit_count
+                            );
+                            return Err(ProxyError::UpstreamError {
+                                status: 413,
+                                body: Some(
+                                    super::traffic_optimizer::size_guard::build_local_413_error_json_string(
+                                        &msg,
+                                    ),
+                                ),
+                            });
+                        }
+                    }
+                }
+
                 // 1. 审计并（非 Raw 模式时）智能优化图片；按账号+端点+会话+策略 4 维隔离缓存，身份不可靠时不复用跨请求缓存
                 let image_scope = if resolved_session.reliable {
                     format!("{auth_endpoint_scope}:{}", resolved_session.id)
                 } else {
                     format!("{auth_endpoint_scope}:once:{}", uuid::Uuid::new_v4().simple())
                 };
+                traffic_auth_endpoint_scope = Some(auth_endpoint_scope.clone());
+                traffic_image_scope = Some(image_scope.clone());
+                traffic_session_reliable = resolved_session.reliable;
+                traffic_session_hash = Some(sess_hash);
+                traffic_request_fingerprint = Some(req_fingerprint);
+                // 允许文件复用时保持原有图片哈希。未知、暂时冷却或并发探测中也不切换编码。
+                let inline_only = !policy.allows_files_upload_for(&auth_endpoint_scope)
+                    || matches!(
+                        opt.capabilities.known_gate(
+                            &scope,
+                            super::traffic_optimizer::CapabilityKind::FilesApi,
+                        ),
+                        Some(super::traffic_optimizer::CapabilityGate::Blocked(
+                            "auto_unsupported" | "manual_deny"
+                        ))
+                    );
                 let mut image_report = opt.images.inspect_and_optimize_body_scoped(
                     &mut filtered_body,
                     &image_scope,
                     resolved_session.reliable,
+                    inline_only,
                     &policy,
                 );
                 let image_opt_saved = image_report
@@ -3475,6 +3591,49 @@ impl RequestForwarder {
                     }
                 }
 
+                // 3b. 智能请求体大小保护：在增量上下文、无损图片优化与可选文件复用之后，
+                // 若当前线路已学习到大小上限且正文仍超过安全目标，按用户授权执行分级历史图片压缩/已有可靠摘要替代；
+                // 未获授权时绝不静默降画质或替换图片。
+                if policy.oversize_guard_enabled {
+                    if let Some(known_limit) = opt.payload_limits.get(&auth_endpoint_scope) {
+                        let pre_guard_len = super::traffic_optimizer::json_byte_len(&filtered_body);
+                        if known_limit.needs_uncompressed_shrink(pre_guard_len) {
+                            let ov_res =
+                                super::traffic_optimizer::size_guard::apply_oversize_protection(
+                                    &mut filtered_body,
+                                    &opt.images,
+                                    &image_scope,
+                                    resolved_session.reliable,
+                                    &known_limit,
+                                    &policy,
+                                );
+                            if ov_res.after_bytes < ov_res.before_bytes {
+                                let delta = ov_res.before_bytes.saturating_sub(ov_res.after_bytes);
+                                traffic_image_opt_saved =
+                                    traffic_image_opt_saved.saturating_add(delta);
+                                image_report.optimized_image_bytes =
+                                    image_report.optimized_image_bytes.saturating_sub(delta);
+                                log::info!(
+                                    "[Traffic] 超限分级保护已生效: provider={}, {} -> {} B (目标 {} B), 分级压缩 {} 张, 已有摘要替代 {} 张, 保留当前轮原图 {} 张",
+                                    provider.id,
+                                    ov_res.before_bytes,
+                                    ov_res.after_bytes,
+                                    ov_res.target_bytes,
+                                    ov_res.tiered_compressed_images,
+                                    ov_res.summary_replaced_images,
+                                    ov_res.preserved_current_turn_images
+                                );
+                            }
+                        }
+                    } else if (policy.allow_oversize_lossy_compression
+                        || policy.allow_oversize_summary_replacement)
+                        && image_report.image_count > 0
+                    {
+                        // 尚未获知该线路限制但用户已提前授权超限救援：暂存工作副本，若首探遭遇 413 立即按实测限制单次救援
+                        traffic_oversize_rescue_body = Some(filtered_body.clone());
+                    }
+                }
+
                 traffic_scope = Some(scope);
                 traffic_full_post_image_len = full_post_image_len;
                 // 记录应用层统计元数据（原始基准已在逻辑请求初始化时锁定一次，此处不覆盖）
@@ -3482,6 +3641,7 @@ impl RequestForwarder {
                     if let Some(acc) = guard.as_mut() {
                         acc.provider_id = provider.id.clone();
                         acc.provider_name = provider.name.clone();
+                        acc.auth_endpoint_scope = auth_endpoint_scope.clone();
                         acc.model = outbound_model.clone().unwrap_or_default();
                         acc.protocol = protocol_label.to_owned();
                         acc.optimization_mode = policy.mode.as_str().to_owned();
@@ -3513,6 +3673,7 @@ impl RequestForwarder {
         if is_body_method {
             if let Some(opt) = &self.traffic_optimizer {
                 let plain_len = wire_body_bytes.len() as u64;
+                traffic_last_plain_len = plain_len;
                 if let Ok(mut guard) = self.traffic_acc.lock() {
                     if let Some(acc) = guard.as_mut() {
                         acc.optimized_request_bytes = plain_len;
@@ -3528,6 +3689,11 @@ impl RequestForwarder {
                 let client_used_zstd = extensions
                     .get::<ClientInboundEncoding>()
                     .is_some_and(|e| e.0.contains("zstd"));
+                // 普通连接在当前账号和端点已确认兼容时优先用 zstd。
+                let prefer_zstd = client_used_zstd || (policy.mode == super::traffic_optimizer::config::TrafficMode::Smart
+                    && traffic_scope.as_ref().is_some_and(|scope| matches!(
+                        opt.capabilities.known_gate(scope, super::traffic_optimizer::CapabilityKind::Zstd),
+                        Some(super::traffic_optimizer::CapabilityGate::Allowed))));
                 let mut blocked_encodings = traffic_scope
                     .as_ref()
                     .map(|s| opt.capabilities.blocked_encodings(s))
@@ -3537,7 +3703,7 @@ impl RequestForwarder {
                 while let Some(enc) = super::traffic_optimizer::choose_wire_encoding(
                     policy.body_compression,
                     wire_body_bytes.len(),
-                    client_used_zstd,
+                    prefer_zstd,
                     &blocked_encodings,
                 ) {
                     let enc_cap = if enc == "zstd" {
@@ -3569,6 +3735,149 @@ impl RequestForwarder {
                         traffic_enc_probe_lease = acquired_lease;
                     }
                     break;
+                }
+
+                // 4a. 仅限制传输体积（Wire）的供应商：在无损传输压缩完成后再判断是否仍超安全目标；
+                // 若无损传输压缩后已 <= 安全目标，则 0 张图片降画质，直接无损发送！
+                let mut plain_len = plain_len;
+                if policy.oversize_guard_enabled {
+                    if let (Some(auth_scope), Some(img_scope)) = (
+                        traffic_auth_endpoint_scope.as_deref(),
+                        traffic_image_scope.as_deref(),
+                    ) {
+                        if let Some(known_limit) = opt.payload_limits.get(auth_scope) {
+                            if known_limit.needs_wire_shrink(wire_body_bytes.len() as u64) {
+                                let ov_res =
+                                    super::traffic_optimizer::size_guard::apply_oversize_protection(
+                                        &mut filtered_body,
+                                        &opt.images,
+                                        img_scope,
+                                        traffic_session_reliable,
+                                        &known_limit,
+                                        &policy,
+                                    );
+                                if ov_res.after_bytes < ov_res.before_bytes {
+                                    if let Ok(shrunk_plain) = serde_json::to_vec(&filtered_body) {
+                                        let shrunk_plain_len = shrunk_plain.len() as u64;
+                                        let delta = ov_res.before_bytes.saturating_sub(ov_res.after_bytes);
+                                        traffic_image_opt_saved =
+                                            traffic_image_opt_saved.saturating_add(delta);
+                                        plain_len = shrunk_plain_len;
+                                        traffic_last_plain_len = shrunk_plain_len;
+                                        if let Ok(mut guard) = self.traffic_acc.lock() {
+                                            if let Some(acc) = guard.as_mut() {
+                                                acc.optimized_request_bytes = shrunk_plain_len;
+                                                acc.optimized_image_bytes =
+                                                    acc.optimized_image_bytes.saturating_sub(delta);
+                                            }
+                                        }
+                                        if let Some(enc) = traffic_wire_encoding {
+                                            if let Ok(Some(recomp)) =
+                                                super::traffic_optimizer::compress_request_body(
+                                                    &shrunk_plain,
+                                                    enc,
+                                                )
+                                            {
+                                                traffic_plain_bytes_for_fallback = Some(shrunk_plain);
+                                                wire_body_bytes = recomp;
+                                            } else {
+                                                traffic_plain_bytes_for_fallback = None;
+                                                wire_body_bytes = shrunk_plain;
+                                                traffic_wire_encoding = None;
+                                            }
+                                        } else {
+                                            wire_body_bytes = shrunk_plain;
+                                        }
+                                        log::info!(
+                                            "[Traffic] Wire 限制经无损压缩后仍超限，已执行授权分级压缩: provider={}, wire={} B (目标 {} B)",
+                                            provider.id,
+                                            wire_body_bytes.len(),
+                                            known_limit.safe_target_bytes()
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4b. 上传前最终大小校验：已知超过该供应商实测硬限制（解压后或传输体）时，
+                // 严禁继续盲目上传必败大包，直接写入短期拒绝缓存并在本地返回清晰中文 413 说明（0 B 上传）。
+                if policy.oversize_guard_enabled {
+                    if let Some(auth_scope) = traffic_auth_endpoint_scope.as_deref() {
+                        if let Some(known_limit) = opt.payload_limits.get(auth_scope) {
+                            let final_wire_len = wire_body_bytes.len() as u64;
+                            if known_limit.exceeds_hard_limit(plain_len, final_wire_len) {
+                                let raw_baseline = self
+                                    .traffic_acc
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.as_ref().map(|a| a.raw_request_bytes))
+                                    .unwrap_or(plain_len.saturating_add(traffic_image_opt_saved));
+                                let msg =
+                                    super::traffic_optimizer::size_guard::build_local_413_error_message(
+                                        &provider.name,
+                                        &known_limit,
+                                        raw_baseline,
+                                        plain_len,
+                                        final_wire_len,
+                                        &policy,
+                                        false,
+                                    );
+                                if let (Some(sh), Some(fp)) = (
+                                    traffic_session_hash.as_deref(),
+                                    traffic_request_fingerprint.as_deref(),
+                                ) {
+                                    let rej_key =
+                                        super::traffic_optimizer::size_guard::OversizeRejectionKey {
+                                            auth_endpoint_scope: auth_scope.to_owned(),
+                                            session_hash: sh.to_owned(),
+                                            request_fingerprint: fp.to_owned(),
+                                            policy_oversize_key: policy.oversize_policy_key(),
+                                            limit_bytes: known_limit.limit_bytes,
+                                        };
+                                    opt.oversize_rejections.record(
+                                        rej_key,
+                                        super::traffic_optimizer::size_guard::CachedOversizeRejection {
+                                            limit_bytes: known_limit.limit_bytes,
+                                            enforcement_stage: known_limit.enforcement_stage,
+                                            raw_request_bytes: raw_baseline,
+                                            post_opt_bytes: plain_len,
+                                            wire_bytes: final_wire_len,
+                                            user_message: msg.clone(),
+                                            hit_count: 1,
+                                            created_at: std::time::Instant::now(),
+                                        },
+                                    );
+                                }
+                                if let Ok(mut guard) = self.traffic_acc.lock() {
+                                    if let Some(acc) = guard.as_mut() {
+                                        acc.record_local_oversize_block(
+                                            &provider.id,
+                                            final_wire_len,
+                                            "HTTP 413: blocked oversized request before upload",
+                                        );
+                                    }
+                                }
+                                log::warn!(
+                                    "[Traffic] 上传前拦截已知超限请求: provider={}, plain={} B, wire={} B, limit={} B ({})",
+                                    provider.id,
+                                    plain_len,
+                                    final_wire_len,
+                                    known_limit.limit_bytes,
+                                    known_limit.enforcement_stage.as_str()
+                                );
+                                return Err(ProxyError::UpstreamError {
+                                    status: 413,
+                                    body: Some(
+                                        super::traffic_optimizer::size_guard::build_local_413_error_json_string(
+                                            &msg,
+                                        ),
+                                    ),
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3924,15 +4233,16 @@ impl RequestForwarder {
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
 
-                // 401/403 鉴权/余额、429 限流、413 请求体过大均绝不触发更大正文或盲目兼容回退
-                if matches!(status_u16, 401 | 403 | 429 | 413) {
+                // 401/403 鉴权/余额、429 限流绝不触发兼容回退；
+                // 413 请求体过大：立刻学习该供应商/账号/端点的限制并写入跨请求防重缓存；
+                // 仅当用户已显式授权超限分级优化且可缩减至安全目标以下时，才在预算内尝试一次更小的救援请求（严禁盲发更大正文）。
+                if matches!(status_u16, 401 | 403 | 429) {
                     if let Ok(mut guard) = self.traffic_acc.lock() {
                         if let Some(acc) = guard.as_mut() {
                             if let Some(slot) = current_attempt_slot {
                                 let label = match status_u16 {
                                     401 | 403 => "auth_or_permission",
-                                    429 => "rate_limit",
-                                    _ => "payload_too_large",
+                                    _ => "rate_limit",
                                 };
                                 acc.finish_attempt(
                                     slot,
@@ -3948,11 +4258,245 @@ impl RequestForwarder {
                     break;
                 }
 
+                if status_u16 == 413 {
+                    let err_413 = upstream_error(response, request_deadline, &log_secrets).await?;
+                    let raw_413_body = match &err_413 {
+                        ProxyError::UpstreamError { body, .. } => body.as_deref().unwrap_or(""),
+                        _ => "",
+                    };
+                    if let Ok(mut guard) = self.traffic_acc.lock() {
+                        if let Some(acc) = guard.as_mut() {
+                            if let Some(slot) = current_attempt_slot {
+                                acc.finish_attempt_detailed(
+                                    slot,
+                                    413,
+                                    0,
+                                    false,
+                                    super::traffic_optimizer::FailureStage::UpstreamHttp,
+                                    super::traffic_optimizer::ErrorSource::UpstreamHttp,
+                                    "payload_too_large",
+                                    "HTTP 413: payload too large",
+                                );
+                            }
+                        }
+                    }
+
+                    let policy = opt.config_snapshot().effective();
+                    if policy.oversize_guard_enabled {
+                        if let Some(auth_scope) = traffic_auth_endpoint_scope.as_deref() {
+                            let learned = opt.payload_limits.record_413(
+                                Some(db_for_caps),
+                                auth_scope,
+                                raw_413_body,
+                                traffic_last_plain_len,
+                                current_wire_bytes,
+                                traffic_wire_encoding,
+                            );
+                            log::warn!(
+                                "[Traffic] 已从 HTTP 413 学习线路 {} 限制: {} B ({}, inferred={})",
+                                provider.id,
+                                learned.limit_bytes,
+                                learned.enforcement_stage.as_str(),
+                                learned.is_inferred
+                            );
+
+                            // 若用户已提前授权超限分级压缩/摘要替代，且持有工作副本：尝试一次严格更小的安全救援
+                            if (policy.allow_oversize_lossy_compression
+                                || policy.allow_oversize_summary_replacement)
+                                && !had_fallback_failure_context
+                            {
+                                if let (Some(mut rescue_body), Some(img_scope)) = (
+                                    traffic_oversize_rescue_body.take(),
+                                    traffic_image_scope.as_deref(),
+                                ) {
+                                    let ov_res =
+                                        super::traffic_optimizer::size_guard::apply_oversize_protection(
+                                            &mut rescue_body,
+                                            &opt.images,
+                                            img_scope,
+                                            traffic_session_reliable,
+                                            &learned,
+                                            &policy,
+                                        );
+                                    if ov_res.fits_target && ov_res.after_bytes < traffic_last_plain_len {
+                                        if let Ok(rescue_plain) = serde_json::to_vec(&rescue_body) {
+                                            let rescue_plain_len = rescue_plain.len() as u64;
+                                            let mut rescue_headers = headers_without_encoding.clone();
+                                            let (rescue_wire, rescue_enc) = match traffic_wire_encoding {
+                                                Some(enc) => match super::traffic_optimizer::compress_request_body(&rescue_plain, enc) {
+                                                    Ok(Some(comp)) => {
+                                                        if let Ok(v) = http::HeaderValue::from_str(enc) {
+                                                            rescue_headers.insert(http::header::CONTENT_ENCODING, v);
+                                                        }
+                                                        (comp, enc)
+                                                    }
+                                                    _ => (rescue_plain, "identity"),
+                                                },
+                                                None => (rescue_plain, "identity"),
+                                            };
+                                            let rescue_wire_len = rescue_wire.len() as u64;
+                                            if !learned.exceeds_target(rescue_plain_len, rescue_wire_len)
+                                                && rescue_wire_len < current_wire_bytes
+                                            {
+                                                let allowed = self
+                                                    .traffic_budget
+                                                    .lock()
+                                                    .ok()
+                                                    .and_then(|mut g| {
+                                                        g.as_mut().map(|b| {
+                                                            b.try_consume_replay(
+                                                                &super::traffic_optimizer::UpstreamErrorClass::PayloadTooLarge,
+                                                                current_wire_bytes,
+                                                                rescue_wire_len,
+                                                                true,
+                                                            )
+                                                        })
+                                                    })
+                                                    .unwrap_or(Ok(()));
+                                                if allowed.is_ok() {
+                                                    log::info!(
+                                                        "[Traffic] 413 触发已授权超限分级救援: provider={}, plain {} -> {} B, wire {} -> {} B",
+                                                        provider.id,
+                                                        traffic_last_plain_len,
+                                                        rescue_plain_len,
+                                                        current_wire_bytes,
+                                                        rescue_wire_len
+                                                    );
+                                                    had_fallback_failure_context = true;
+                                                    traffic_last_plain_len = rescue_plain_len;
+                                                    current_wire_bytes = rescue_wire_len;
+                                                    if let Ok(mut guard) = self.traffic_acc.lock() {
+                                                        if let Some(acc) = guard.as_mut() {
+                                                            acc.optimized_request_bytes = rescue_plain_len;
+                                                        }
+                                                    }
+                                                    let (fb_resp, fb_slot) = self
+                                                        .send_upstream_with_traffic(
+                                                            &provider.id,
+                                                            super::traffic_optimizer::AttemptKind::CompatFallback,
+                                                            rescue_enc,
+                                                            &url,
+                                                            &target_for_log,
+                                                            method,
+                                                            rescue_headers,
+                                                            extensions,
+                                                            rescue_wire,
+                                                            request_is_streaming,
+                                                            preserve_exact_header_case,
+                                                            request_deadline,
+                                                        )
+                                                        .await
+                                                        .map_err(|(e, _, _)| e)?;
+                                                    current_attempt_slot = fb_slot;
+                                                    response = fb_resp;
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 无法安全缩减或未授权：写入短期防重缓存并返回清晰中文 413 提示
+                            let raw_baseline = self
+                                .traffic_acc
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.as_ref().map(|a| a.raw_request_bytes))
+                                .unwrap_or(traffic_last_plain_len.saturating_add(traffic_image_opt_saved));
+                            let msg =
+                                super::traffic_optimizer::size_guard::build_local_413_error_message(
+                                    &provider.name,
+                                    &learned,
+                                    raw_baseline,
+                                    traffic_last_plain_len,
+                                    current_wire_bytes,
+                                    &policy,
+                                    false,
+                                );
+                            if let (Some(sh), Some(fp)) = (
+                                traffic_session_hash.as_deref(),
+                                traffic_request_fingerprint.as_deref(),
+                            ) {
+                                let rej_key =
+                                    super::traffic_optimizer::size_guard::OversizeRejectionKey {
+                                        auth_endpoint_scope: auth_scope.to_owned(),
+                                        session_hash: sh.to_owned(),
+                                        request_fingerprint: fp.to_owned(),
+                                        policy_oversize_key: policy.oversize_policy_key(),
+                                        limit_bytes: learned.limit_bytes,
+                                    };
+                                opt.oversize_rejections.record(
+                                    rej_key,
+                                    super::traffic_optimizer::size_guard::CachedOversizeRejection {
+                                        limit_bytes: learned.limit_bytes,
+                                        enforcement_stage: learned.enforcement_stage,
+                                        raw_request_bytes: raw_baseline,
+                                        post_opt_bytes: traffic_last_plain_len,
+                                        wire_bytes: current_wire_bytes,
+                                        user_message: msg.clone(),
+                                        hit_count: 1,
+                                        created_at: std::time::Instant::now(),
+                                    },
+                                );
+                            }
+                            return Err(ProxyError::UpstreamError {
+                                status: 413,
+                                body: Some(
+                                    super::traffic_optimizer::size_guard::build_local_413_error_json_string(
+                                        &msg,
+                                    ),
+                                ),
+                            });
+                        }
+                    }
+                    return Err(err_413);
+                }
+
                 let has_fallback = (traffic_wire_encoding.is_some()
                     && traffic_plain_bytes_for_fallback.is_some())
                     || traffic_incremental_fallback.is_some()
                     || traffic_files_fallback.is_some();
                 if !has_fallback {
+                    if !had_fallback_failure_context
+                        && matches!(status_u16, 400 | 404 | 422)
+                        && traffic_client_prev_response_id.is_some()
+                    {
+                        let err = upstream_error(response, request_deadline, &log_secrets).await?;
+                        if let (
+                            Some(prev_id),
+                            Some(auth_scope),
+                            ProxyError::UpstreamError {
+                                status: st,
+                                body: Some(raw_b),
+                            },
+                        ) = (
+                            traffic_client_prev_response_id.as_deref(),
+                            traffic_auth_endpoint_scope.as_deref(),
+                            &err,
+                        ) {
+                            if super::traffic_optimizer::size_guard::is_previous_response_not_found_error(
+                                *st, raw_b,
+                            ) {
+                                opt.response_provenance
+                                    .mark_rejected_for_scope(prev_id, auth_scope);
+                                log::warn!(
+                                    "[Traffic] 当前线路 {} 拒绝未知/过期 previous_response_id ({})，已登记防重并引导客户端以完整上下文恢复",
+                                    provider.id,
+                                    super::traffic_optimizer::mask_identifier(prev_id)
+                                );
+                                return Err(ProxyError::UpstreamError {
+                                    status: 400,
+                                    body: Some(
+                                        super::traffic_optimizer::size_guard::build_foreign_prev_response_error_json(
+                                            prev_id,
+                                        ),
+                                    ),
+                                });
+                            }
+                        }
+                        return Err(err);
+                    }
                     if had_fallback_failure_context {
                         // 全量回退也失败：读取并保留第二次错误与第一次错误合并供诊断
                         let err = upstream_error(response, request_deadline, &log_secrets).await?;
@@ -4015,6 +4559,35 @@ impl RequestForwarder {
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
                 let err = upstream_error(response, request_deadline, &log_secrets).await?;
+                // 客户端直传的未知/过期 previous_response_id（如官方直连产生或归属缓存过期后）被当前线路拒绝：
+                // 登记该 (prev_id, scope) 拒收记录以防重复发送，并规范化返回 previous_response_not_found 促使客户端完整恢复上下文。
+                if traffic_incremental_fallback.is_none() {
+                    if let (Some(prev_id), Some(auth_scope), ProxyError::UpstreamError { status: st, body: Some(raw_b) }) = (
+                        traffic_client_prev_response_id.as_deref(),
+                        traffic_auth_endpoint_scope.as_deref(),
+                        &err,
+                    ) {
+                        if super::traffic_optimizer::size_guard::is_previous_response_not_found_error(
+                            *st, raw_b,
+                        ) {
+                            opt.response_provenance
+                                .mark_rejected_for_scope(prev_id, auth_scope);
+                            log::warn!(
+                                "[Traffic] 当前线路 {} 拒绝未知/过期 previous_response_id ({})，已登记防重并引导客户端以完整上下文恢复",
+                                provider.id,
+                                super::traffic_optimizer::mask_identifier(prev_id)
+                            );
+                            return Err(ProxyError::UpstreamError {
+                                status: 400,
+                                body: Some(
+                                    super::traffic_optimizer::size_guard::build_foreign_prev_response_error_json(
+                                        prev_id,
+                                    ),
+                                ),
+                            });
+                        }
+                    }
+                }
                 let err_class = super::traffic_optimizer::classify_upstream_error(
                     &err,
                     traffic_wire_encoding,
@@ -4684,6 +5257,14 @@ impl RequestForwarder {
                 }
             }
             if let Some(opt) = &self.traffic_optimizer {
+                if let Some(auth_scope) = traffic_auth_endpoint_scope.as_deref() {
+                    opt.payload_limits.observe_success_size(
+                        Some(db_for_caps),
+                        auth_scope,
+                        traffic_last_plain_len,
+                        current_wire_bytes,
+                    );
+                }
                 if let Some(acc) = self.traffic_acc.lock().ok().and_then(|mut g| g.take()) {
                     response = super::traffic_optimizer::attach_response_observer(
                         response,

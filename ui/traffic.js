@@ -77,6 +77,8 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
     upstream_processing_400: "上游 400 处理失败",
     upstream_auth_failed: "上游鉴权失败",
     upstream_rate_limited: "上游限流 429",
+    payload_too_large: "上游 413 请求体超限",
+    payload_too_large_blocked_locally: "本地拦截 413 超限（0 B）",
     upstream_http_5xx: "上游 5xx",
     proxy_html_error_page: "网关 HTML 错误页",
     client_cancelled: "客户端取消",
@@ -149,6 +151,9 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
       bodyCompression: "auto",
       largeRequestRetryGuard: true,
       maxRetryBudgetMb: 0,
+      oversizeGuardEnabled: true,
+      allowOversizeLossyCompression: false,
+      allowOversizeSummaryReplacement: false,
       alerts: { enabled: true, singleRequestMb: 20, sessionMb: 500, hourlyMb: 1024, dailyMb: 5120 },
     };
   }
@@ -712,6 +717,24 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
           </button>`).join("")}
         </div>
         ${cfg.mode === "data_saver" ? `<div class="traffic-quality-notice">${html(stats?.dataSaverQualityNotice || "")}</div>` : ""}
+        ${cfg.mode !== "raw" ? (() => {
+          const curLim = stats?.currentProvider?.learnedPayloadLimit || null;
+          const limText = curLim
+            ? `已学习「${stats.currentProvider.providerName}」单次上限 ${(curLim.limitBytes / 1_000_000).toFixed(1)} MB（${curLim.enforcementStageLabel}，安全目标 ${(curLim.safeTargetBytes / 1_000_000).toFixed(2)} MB）`
+            : "";
+          return `<div class="traffic-oversize-strip" style="margin-top:10px;padding:10px 12px;border-radius:10px;border:1px solid var(--line);display:grid;gap:6px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <strong style="font-size:12.5px">超大上下文 413 保护与授权（智能模式默认纯无损）</strong>
+              ${limText ? pill(limText, "warn") : pill("默认不静默降画质或删图", "")}
+            </div>
+            <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px">
+              <label class="switch toggle"><input type="checkbox" role="switch" data-oversize-toggle="oversizeGuardEnabled" ${checked(cfg.oversizeGuardEnabled !== false)} ${saving ? "disabled" : ""}>启用超限保护与防重复 413 拦截</label>
+              <label class="switch toggle"><input type="checkbox" role="switch" data-oversize-toggle="allowOversizeLossyCompression" ${checked(cfg.allowOversizeLossyCompression)} ${saving ? "disabled" : ""}>超限时授权对较早历史图片分级压缩（保留当前轮原图）</label>
+              <label class="switch toggle"><input type="checkbox" role="switch" data-oversize-toggle="allowOversizeSummaryReplacement" ${checked(cfg.allowOversizeSummaryReplacement)} ${saving ? "disabled" : ""}>超限时授权以已有文字摘要替代较早历史图片</label>
+            </div>
+            <small class="muted">${html(stats?.oversizeOptimizationNotice || "正常请求保持原分辨率与无损；仅在超过当前线路已确认请求体上限且获得上方显式授权时，才会对较早历史图片分级压缩或复用上下文已有文字摘要。")}</small>
+          </div>`;
+        })() : ""}
         ${renderPreviewComparison()}
         ${expanded ? `<form id="traffic-config-form" class="traffic-config-grid">
           <label class="switch toggle"><input type="checkbox" role="switch" name="incrementalContext" ${checked(cfg.incrementalContext)}>启用 Responses 增量上下文（previous_response_id，尊重 store=false，502 有限冷却）</label>
@@ -875,6 +898,14 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
         }
       };
       reader.readAsDataURL(file);
+      return true;
+    }
+    if (target.matches("[data-oversize-toggle]")) {
+      const field = target.dataset.oversizeToggle;
+      if (field) {
+        const base = { ...defaultConfig(), ...(config || {}) };
+        saveConfig({ ...base, [field]: Boolean(target.checked) });
+      }
       return true;
     }
     if (!target.matches("[data-traffic-filter]")) return false;

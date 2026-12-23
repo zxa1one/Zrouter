@@ -1197,10 +1197,15 @@ pub async fn handle_chat_completions(
     .await
 }
 
-/// Responses 的 WebSocket 握手（GET 升级请求）：本地代理只讲 HTTP/SSE，回 426。Codex 内置
-/// 的 openai 默认先连 WebSocket，握手拿到 426 就在本会话里改走 HTTP，其它失败要把重试
-/// 用完才回退。
-pub async fn handle_responses_websocket() -> (StatusCode, Json<Value>) {
+/// 仅显式指定的原生线路可试用连接内续接。升级前未通过检查时仍返回 426，
+/// 让 Codex 直接回到常规 HTTP 转发。升级之后绝不由路由重放请求。
+pub async fn handle_responses_websocket(
+    State(state): State<ProxyState>,
+    mut request: axum::extract::Request,
+) -> axum::response::Response {
+    if let Some(response) = super::codex_ws::try_upgrade(&state, &mut request).await {
+        return response;
+    }
     (
         StatusCode::UPGRADE_REQUIRED,
         Json(json!({
@@ -1211,6 +1216,7 @@ pub async fn handle_responses_websocket() -> (StatusCode, Json<Value>) {
             }
         })),
     )
+        .into_response()
 }
 
 /// 处理 /v1/responses 请求（OpenAI Responses API - Codex CLI 透传）
@@ -2613,21 +2619,33 @@ fn codex_proxy_error_json(
             upstream_status.unwrap_or_default()
         )
     } else if upstream_status == Some(413) {
-        // 上游网关可能返回整页 HTML，这里只展示可操作的请求体大小提示。
-        format!(
-            concat!(
-                "Upstream provider rejected the request with HTTP 413 (Payload Too Large). ",
-                "The request body exceeds the upstream gateway's size limit; this is the ",
-                "provider's server-side limit, not a Zrouter limit. ",
-                "Provider: {provider}; model: {model}; endpoint: {endpoint}. ",
-                "To recover, shrink the request: run /compact, remove large pasted logs or ",
-                "inline images, or ask the provider to raise its request body limit ",
-                "(e.g. nginx client_max_body_size)."
-            ),
-            provider = provider_name,
-            model = request_model,
-            endpoint = endpoint,
-        )
+        // 若已由 Zrouter 请求体大小保护模块生成清晰脱敏的中文超限提示，直接保留，
+        // 避免覆盖具体限制数值、校验阶段（解压后/传输体）与可操作授权建议；
+        // 对原始模式或上游返回的整页 nginx HTML 413 仍保留原安全兜底提示。
+        let zrouter_413_msg = error_obj
+            .get("message")
+            .and_then(|value| value.as_str())
+            .filter(|msg| {
+                error_obj.get("code").and_then(|v| v.as_str()) == Some("request_body_too_large")
+                    && msg.starts_with("当前线路「")
+            })
+            .map(ToString::to_string);
+        zrouter_413_msg.unwrap_or_else(|| {
+            format!(
+                concat!(
+                    "Upstream provider rejected the request with HTTP 413 (Payload Too Large). ",
+                    "The request body exceeds the upstream gateway's size limit; this is the ",
+                    "provider's server-side limit, not a Zrouter limit. ",
+                    "Provider: {provider}; model: {model}; endpoint: {endpoint}. ",
+                    "To recover, shrink the request: run /compact, remove large pasted logs or ",
+                    "inline images, or ask the provider to raise its request body limit ",
+                    "(e.g. nginx client_max_body_size)."
+                ),
+                provider = provider_name,
+                model = request_model,
+                endpoint = endpoint,
+            )
+        })
     } else {
         let cause = error_obj
             .get("message")

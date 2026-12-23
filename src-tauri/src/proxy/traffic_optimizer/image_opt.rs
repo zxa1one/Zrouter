@@ -1,3 +1,5 @@
+mod profiled_png;
+
 use super::config::{EffectiveTrafficPolicy, TrafficMode, DATA_SAVER_QUALITY_NOTICE};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use image::{
@@ -19,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DEFAULT_MAX_CACHED_IMAGES: usize = 256;
+const DEFAULT_MAX_CACHED_IMAGES: usize = 512;
 const DEFAULT_MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 const MAX_SEEN_SESSIONS: usize = 256;
@@ -108,6 +110,8 @@ pub struct CachedOptimizedImage {
 
 #[derive(Debug, Clone, Default)]
 pub struct ImageAuditReport {
+    // 限制单个无状态请求中额外的截图编码耗时，多图分批处理。
+    profile_budget: Option<Duration>,
     pub image_count: usize,
     pub unique_image_count: usize,
     pub duplicate_image_count: usize,
@@ -339,11 +343,23 @@ impl ImageOptCache {
         body: &mut Value,
         scope_key: &str,
         cache_reusable: bool,
+        inline_only: bool,
         policy: &EffectiveTrafficPolicy,
     ) -> ImageAuditReport {
         let mut report = ImageAuditReport::default();
         let mut seen_in_request: HashSet<String> = HashSet::new();
-        let profile_key = policy.image_profile_key();
+        let mut profile_key = policy.image_profile_key();
+        // 仅处理无状态、无法文件复用的完整请求，避免破坏增量前缀或已上传的文件引用。
+        if policy.mode == TrafficMode::Smart
+            && body.get("store") == Some(&Value::Bool(false))
+            && body.get("previous_response_id").is_none()
+            && body.get("input").is_some_and(Value::is_array)
+            && cache_reusable
+            && inline_only
+        {
+            profile_key.push_str(":stateless-png");
+            report.profile_budget = Some(Duration::from_millis(300));
+        }
 
         // 1. OpenAI Responses `input`
         if let Some(input) = body.get_mut("input") {
@@ -406,7 +422,69 @@ impl ImageOptCache {
         scope_key: &str,
         policy: &EffectiveTrafficPolicy,
     ) -> ImageAuditReport {
-        self.inspect_and_optimize_body_scoped(body, scope_key, true, policy)
+        self.inspect_and_optimize_body_scoped(body, scope_key, true, !policy.files_api_upload, policy)
+    }
+
+    /// 供超限分级保护调用（仅在用户明确授权 `allow_oversize_lossy_compression` 且请求仍超限时触发）：
+    /// 按指定档位（最大边长 + JPEG 质量）对单张较早历史图片执行缩放/有损压缩，并按档位隔离缓存。
+    /// - 自动烘焙 EXIF Orientation；
+    /// - 保留真实透明通道（含半透明图优先缩放后 PNG）；
+    /// - 对 macOS Display P3 截图等含非 sRGB ICC 的静态 PNG，在用户授权超限救援下允许解码缩放压缩以真正突破 64MB 限制；
+    /// - 压缩后体积未严格变小则返回 `None`，绝不反向膨胀或修改用户本地源文件。
+    pub(crate) fn optimize_image_for_oversize_tier(
+        &self,
+        mime: &str,
+        b64: &str,
+        precomputed_sha256: Option<&str>,
+        scope_key: &str,
+        cache_reusable: bool,
+        tier_id: &str,
+        max_edge: u32,
+        jpeg_quality: u8,
+    ) -> Option<(String, String, u64)> {
+        let sha256_hex = match precomputed_sha256 {
+            Some(s) if !s.is_empty() => s.to_owned(),
+            _ => hex_sha256(b64.as_bytes()),
+        };
+        let profile_key = format!("oversize_tier={tier_id}:edge={max_edge}:q={jpeg_quality}");
+        let cache_key: ImageCacheKey = (scope_key.to_owned(), profile_key, sha256_hex.clone());
+
+        if cache_reusable {
+            if let Ok(mut guard) = self.inner.lock() {
+                guard.evict_expired(Instant::now());
+                guard.total_lookups += 1;
+                if let Some(hit) = guard.entries.get(&cache_key).cloned() {
+                    guard.total_hits += 1;
+                    if hit.was_optimized && !hit.output_b64.is_empty() && hit.output_b64.len() < b64.len() {
+                        let saved = b64.len().saturating_sub(hit.output_b64.len()) as u64;
+                        return Some((hit.output_mime, hit.output_b64, saved));
+                    }
+                    return None;
+                }
+            }
+        }
+
+        let computed = optimize_single_base64_for_oversize_tier(
+            mime,
+            b64,
+            &sha256_hex,
+            max_edge,
+            jpeg_quality,
+        );
+        if cache_reusable && computed.skip_reason != "concurrency_limit" {
+            if let Ok(mut guard) = self.inner.lock() {
+                guard.insert_entry(cache_key, computed.clone());
+            }
+        }
+        if computed.was_optimized
+            && !computed.output_b64.is_empty()
+            && computed.output_b64.len() < b64.len()
+        {
+            let saved = b64.len().saturating_sub(computed.output_b64.len()) as u64;
+            Some((computed.output_mime, computed.output_b64, saved))
+        } else {
+            None
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -711,8 +789,12 @@ impl ImageOptCache {
             report.cache_hits += 1;
             hit
         } else {
-            let computed = optimize_single_base64(mime, b64, &sha256_hex, policy);
-            if cache_reusable && computed.skip_reason != "concurrency_limit" {
+            let computed = optimize_single_base64(
+                mime, b64, &sha256_hex, policy, report.profile_budget.as_mut(),
+            );
+            if cache_reusable
+                && !matches!(computed.skip_reason, "concurrency_limit" | "profile_budget")
+            {
                 if let Ok(mut guard) = self.inner.lock() {
                     guard.insert_entry(cache_key, computed.clone());
                 }
@@ -1065,6 +1147,7 @@ fn optimize_single_base64(
     b64: &str,
     sha256_hex: &str,
     policy: &EffectiveTrafficPolicy,
+    profile_budget: Option<&mut Duration>,
 ) -> CachedOptimizedImage {
     let started = Instant::now();
     let fallback = |raw_len: usize,
@@ -1173,6 +1256,35 @@ fn optimize_single_base64(
         }
     } else if is_png {
         let png_meta = inspect_png_safety(&raw_bytes);
+        if png_meta.has_non_srgb_icc && !png_meta.is_animated_apng {
+            if let Some(budget) = profile_budget {
+                let kind = ImageKind::ScreenshotOrCode;
+                let unchanged = |why| {
+                    fallback(raw_bytes.len(), why, kind, (0, 0), true, None, true)
+                };
+                if budget.is_zero() {
+                    return unchanged("profile_budget");
+                }
+                let Some(_job) = ImageJobGuard::try_acquire() else {
+                    return unchanged("concurrency_limit");
+                };
+                let candidate = profiled_png::repack(&raw_bytes);
+                *budget = budget.saturating_sub(started.elapsed());
+                if let Some((out, w, h)) = candidate {
+                    if out.len().saturating_mul(100) < raw_bytes.len().saturating_mul(98)
+                        && started.elapsed() < MAX_IMAGE_OPT_BUDGET
+                    {
+                        let mut entry =
+                            fallback(raw_bytes.len(), "", kind, (w, h), true, None, true);
+                        entry.optimized_raw_bytes = out.len();
+                        entry.output_b64 = B64.encode(out);
+                        entry.output_b64_sha256_hex = hex_sha256(entry.output_b64.as_bytes());
+                        entry.was_optimized = true;
+                        return entry;
+                    }
+                }
+            }
+        }
         if png_meta.is_animated_apng || png_meta.has_non_srgb_icc {
             return fallback(
                 raw_bytes.len(),
@@ -1385,6 +1497,161 @@ fn optimize_single_base64(
     )
 }
 
+/// 超限分级历史图片压缩核心实现（仅在用户明确授权且超出上游限制时由 `size_guard` 调用）。
+fn optimize_single_base64_for_oversize_tier(
+    mime: &str,
+    b64: &str,
+    sha256_hex: &str,
+    max_edge: u32,
+    jpeg_quality: u8,
+) -> CachedOptimizedImage {
+    let started = Instant::now();
+    let fallback = |raw_len: usize, reason: &'static str| CachedOptimizedImage {
+        sha256_hex: sha256_hex.to_owned(),
+        output_b64_sha256_hex: sha256_hex.to_owned(),
+        kind: ImageKind::ScreenshotOrCode,
+        original_raw_bytes: raw_len,
+        optimized_raw_bytes: raw_len,
+        output_mime: mime.to_owned(),
+        output_b64: String::new(),
+        was_optimized: false,
+        skip_reason: reason,
+        width: 0,
+        height: 0,
+        out_width: 0,
+        out_height: 0,
+        alpha_preserved: false,
+        exif_orientation: None,
+        color_profile_preserved: true,
+        created_at: started,
+    };
+
+    let mime_lower = mime.to_ascii_lowercase();
+    let is_png = mime_lower == "image/png";
+    let is_jpeg = mime_lower == "image/jpeg" || mime_lower == "image/jpg";
+    if !is_png && !is_jpeg {
+        return fallback((b64.len() * 3) / 4, "unsupported_format_preserved");
+    }
+    let approx_raw = (b64.len() * 3) / 4;
+    if approx_raw > MAX_SINGLE_RAW_BYTES {
+        return fallback(approx_raw, "raw_size_limit_exceeded");
+    }
+    let Ok(raw_bytes) = B64.decode(b64.as_bytes()) else {
+        return fallback(approx_raw, "base64_decode_failed");
+    };
+    if raw_bytes.len() > MAX_SINGLE_RAW_BYTES || raw_bytes.len() < MIN_OPTIMIZE_BYTES {
+        return fallback(raw_bytes.len(), "size_skipped");
+    }
+
+    let mut jpeg_meta = JpegSafetyMeta::default();
+    if is_jpeg {
+        jpeg_meta = inspect_jpeg_safety(&raw_bytes);
+        if jpeg_meta.is_cmyk || jpeg_meta.corrupt_exif {
+            return fallback(raw_bytes.len(), "cmyk_or_corrupt_exif_preserved");
+        }
+    } else if is_png {
+        let png_meta = inspect_png_safety(&raw_bytes);
+        if png_meta.is_animated_apng {
+            return fallback(raw_bytes.len(), "animated_png_preserved");
+        }
+    }
+
+    let Some((hw, hh)) = ImageReader::new(Cursor::new(&raw_bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_dimensions().ok())
+    else {
+        return fallback(raw_bytes.len(), "decode_failed");
+    };
+    if hw == 0 || hh == 0 || (hw as u64).saturating_mul(hh as u64) > MAX_DECODE_PIXELS {
+        return fallback(raw_bytes.len(), "pixel_limit_exceeded");
+    }
+
+    let Some(_job_guard) = ImageJobGuard::try_acquire() else {
+        return fallback(raw_bytes.len(), "concurrency_limit");
+    };
+    let Ok(decoded) = image::load_from_memory(&raw_bytes) else {
+        return fallback(raw_bytes.len(), "decode_failed");
+    };
+    let img = if let Some(orient) = jpeg_meta.orientation.filter(|&o| (2..=8).contains(&o)) {
+        apply_exif_orientation(decoded, orient)
+    } else {
+        decoded
+    };
+    let (w, h) = img.dimensions();
+    let kind = classify_image(&img);
+    let has_real_alpha = kind == ImageKind::GraphicWithAlpha || image_has_non_opaque_alpha(&img);
+
+    let working = if max_edge > 0 && w.max(h) > max_edge {
+        let (nw, nh) = if w >= h {
+            (
+                max_edge,
+                ((h as u64 * max_edge as u64) / w.max(1) as u64).max(1) as u32,
+            )
+        } else {
+            (
+                ((w as u64 * max_edge as u64) / h.max(1) as u64).max(1) as u32,
+                max_edge,
+            )
+        };
+        img.resize_exact(nw, nh, FilterType::Lanczos3)
+    } else {
+        img
+    };
+    let (out_w, out_h) = working.dimensions();
+    let keep_alpha = has_real_alpha || image_has_non_opaque_alpha(&working);
+    let q = jpeg_quality.clamp(52, 92);
+
+    let mut best: Option<(String, Vec<u8>)> = None;
+    if keep_alpha {
+        // 透明图优先尝试缩放后的 PNG，保留透明通道
+        if let Some(png_bytes) = encode_png_best(&working, true) {
+            best = Some(("image/png".to_owned(), png_bytes));
+        }
+    } else {
+        // 非透明图（含截图/照片）：比较高质量 JPEG 与无损 PNG，取更小者以突破 64MB 上限同时保持文字清晰
+        if let Some(jpg_bytes) = encode_jpeg(&working, q) {
+            best = Some(("image/jpeg".to_owned(), jpg_bytes));
+        }
+        if kind == ImageKind::ScreenshotOrCode && started.elapsed() < MAX_IMAGE_OPT_BUDGET {
+            if let Some(png_bytes) = encode_png_best(&working, false) {
+                let jpg_len = best.as_ref().map_or(usize::MAX, |(_, b)| b.len());
+                if png_bytes.len() < jpg_len {
+                    best = Some(("image/png".to_owned(), png_bytes));
+                }
+            }
+        }
+    }
+
+    if let Some((out_mime, out_bytes)) = best {
+        if out_bytes.len().saturating_mul(100) < raw_bytes.len().saturating_mul(97) {
+            let out_b64 = B64.encode(&out_bytes);
+            let output_b64_sha256_hex = hex_sha256(out_b64.as_bytes());
+            return CachedOptimizedImage {
+                sha256_hex: sha256_hex.to_owned(),
+                output_b64_sha256_hex,
+                kind,
+                original_raw_bytes: raw_bytes.len(),
+                optimized_raw_bytes: out_bytes.len(),
+                output_mime: out_mime,
+                output_b64: out_b64,
+                was_optimized: true,
+                skip_reason: "",
+                width: w,
+                height: h,
+                out_width: out_w,
+                out_height: out_h,
+                alpha_preserved: keep_alpha,
+                exif_orientation: jpeg_meta.orientation,
+                color_profile_preserved: false,
+                created_at: started,
+            };
+        }
+    }
+
+    fallback(raw_bytes.len(), "not_smaller_kept_original")
+}
+
 /// 生成内置高质量合成测试样本（包含细密终端/中文模拟笔画区 + 连续色彩照片渐变区），
 /// 供 UI 在不读取任何用户真实文件的情况下一键预览对比智能无损与省流模式效果。
 fn build_synthetic_preview_sample_data_url() -> String {
@@ -1510,7 +1777,9 @@ pub fn preview_image_optimization(
         });
     }
 
-    let res = optimize_single_base64(mime, b64, &sha, policy);
+    let mut preview_budget = MAX_IMAGE_OPT_BUDGET;
+    let budget = (policy.mode == TrafficMode::Smart).then_some(&mut preview_budget);
+    let res = optimize_single_base64(mime, b64, &sha, policy, budget);
     let saved_bytes = res.original_raw_bytes.saturating_sub(res.optimized_raw_bytes);
     let saved_pct = if res.original_raw_bytes > 0 {
         (saved_bytes as f64 * 100.0) / res.original_raw_bytes as f64

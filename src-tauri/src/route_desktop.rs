@@ -201,6 +201,45 @@ fn clear_backup(state: &AppState, app: &AppType) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn z_codex_trial(state: State<'_, AppState>, enabled: bool, id: String) -> Result<(), String> {
+    set_codex_trial(&state, enabled, &id).await
+}
+
+async fn set_codex_trial(state: &AppState, enabled: bool, id: &str) -> Result<(), String> {
+    use crate::proxy::codex_ws;
+    let _lock = LIFECYCLE.lock().await;
+    let app = AppType::Codex;
+    let mode = controller::app_mode_view(state, &app)?;
+    if !mode.attached || !backup::exists("codex") || !state.proxy_service.is_running().await
+        || mode.route_provider_id.as_deref() != Some(id) {
+        return Err("请先接管 Codex，并确认当前线路。".into());
+    }
+    recovery::validate_snapshot("codex")?;
+    if enabled {
+        if !codex_ws::permitted(&state.db).await {
+            return Err("长连接仅适用于智能模式下的单线路。文件复用、分流、自动切换、隐私过滤、聚合或限额保护启用时保留普通连接。".into());
+        }
+        let (provider, _) = crate::mode::current::routing_providers(&state.db, &app, false)?;
+        if !provider.is_some_and(|p| p.id == id && codex_ws::endpoint_for(&p).is_some()) {
+            return Err("仅支持使用 HTTPS 的原生 Responses 单线路，且不能有模型映射。".into());
+        }
+    }
+    let previous = codex_ws::selected();
+    let saved = state.db.get_setting(codex_ws::DISABLED)?;
+    state.db.set_setting(codex_ws::DISABLED, if enabled { "0" } else { "1" })?;
+    codex_ws::select(enabled.then(||id.to_owned()));
+    if let Err(e) = controller::enter_with_route(state, &app, false, Some(id)).await {
+        codex_ws::select(previous);
+        match saved {
+            Some(value) => state.db.set_setting(codex_ws::DISABLED, &value)?,
+            None => state.db.delete_setting(codex_ws::DISABLED)?,
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
 async fn detach(state: &AppState, app: &AppType) -> Result<(), String> {
     recovery::validate_snapshot(app.as_str())?;
     let mode = {
@@ -224,6 +263,7 @@ async fn detach(state: &AppState, app: &AppType) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     backup::restore(app.as_str())?;
+    if *app == AppType::Codex { crate::proxy::codex_ws::select(None); }
     clear_backup(state, app)
 }
 
@@ -251,6 +291,7 @@ async fn attach(state: &AppState, app: &AppType, provider_id: &str) -> Result<()
         }
         let (origin, _) = state.proxy_service.build_proxy_urls().await?;
         recovery::record(app.as_str(), app.as_str(), &origin)?;
+        crate::proxy::codex_ws::select_for_attach(&state.db, app, provider_id).await;
         controller::enter_with_route(state, app, false, Some(provider_id)).await
     }
     .await;
@@ -310,6 +351,55 @@ async fn route_overview(state: State<'_, AppState>, app: String) -> Result<Route
 async fn restore_and_stop(state: &AppState) -> Result<(), String> {
     let _lock = LIFECYCLE.lock().await;
     restore_and_stop_locked(state).await
+}
+
+#[cfg(test)]
+pub(crate) async fn attach_for_test(
+    state: &AppState,
+    app: &AppType,
+    provider_id: &str,
+) -> Result<(), String> {
+    attach(state, app, provider_id).await.map_err(|e| format!("{e:?}"))
+}
+
+#[cfg(test)]
+pub(crate) async fn restore_and_stop_for_test(state: &AppState) -> Result<(), String> {
+    restore_and_stop(state).await
+}
+
+#[cfg(test)]
+pub(crate) fn is_attached_for_test(app: &AppType) -> bool {
+    control::is_attached(app)
+}
+
+#[cfg(test)]
+pub(crate) async fn switch_primary_for_test(
+    state: &AppState,
+    app: &AppType,
+    id: &str,
+) -> Result<(), String> {
+    let _guard = LIFECYCLE.lock().await;
+    if id == DIRECT_BACKUP || !state.db.provider_exists(id, app)? {
+        return Err("线路不存在。".into());
+    }
+    let previous = crate::proxy::codex_ws::selected();
+    if *app == AppType::Codex && controller::app_mode_view(state, app)?.attached {
+        crate::proxy::codex_ws::select_for_attach(&state.db, app, id).await;
+    }
+    if let Err(e) = controller::set_route(state, app, id).await {
+        if *app == AppType::Codex {
+            crate::proxy::codex_ws::select(previous);
+        }
+        return Err(e);
+    }
+    if *app == AppType::Codex {
+        crate::proxy::codex_ws::notify_route_changed();
+    }
+    state
+        .proxy_service
+        .forget_circuit_breakers(app, Some(id))
+        .await;
+    Ok(())
 }
 
 async fn restore_and_stop_locked(state: &AppState) -> Result<(), String> {
@@ -764,6 +854,7 @@ pub fn run() {
             z_save_client,
             z_delete_client,
             z_restore_client,
+            z_codex_trial,
             z_preview,
             z_settings,
             shell::z_panel_data,
@@ -1034,6 +1125,49 @@ mod tests {
         primary_task.abort();
         backup_task.abort();
     }
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn trial_codex_ws_switch_restores_original() {
+        let home = crate::test_support::TempUserHome::new();
+        crate::settings::reload_settings().unwrap();
+        let codex = home.path().join(".codex/config.toml");
+        let original = "# user config\nmodel = 'original'\ncli_auth_credentials_store = 'file'\n";
+        crate::config::atomic_write_private(&codex, original.as_bytes()).unwrap();
+        let state = AppState::new(Arc::new(Database::memory().unwrap()));
+        let mut global = state.db.get_global_proxy_config().await.unwrap();
+        global.listen_port = 0;
+        state.db.update_global_proxy_config(global).await.unwrap();
+        let app = AppType::Codex;
+        line(&state,&app,"trial","https://gateway.example.com/v1".into(),"openai_responses","test-model");
+        let mut provider=state.db.get_provider_by_id("trial",&app).unwrap().unwrap();
+        provider.category=Some("custom".into());
+        state.db.save_provider(&app,&provider).unwrap();
+        attach(&state,&app,"trial").await.unwrap();
+        let active=||{
+            let d=std::fs::read_to_string(&codex).unwrap().parse::<toml_edit::DocumentMut>().unwrap();
+            d["model_providers"][d["model_provider"].as_str().unwrap()].get("supports_websockets").and_then(|v|v.as_bool()).unwrap_or(false)
+        };
+        assert!(active(), "default on for eligible native provider");
+        assert!(set_codex_trial(&state,true,"other").await.is_err());
+        set_codex_trial(&state,false,"trial").await.unwrap();
+        assert!(!active());
+        restore_and_stop(&state).await.unwrap();
+        attach(&state,&app,"trial").await.unwrap();
+        assert!(!active(), "manual opt-out persists");
+        state.db.set_setting("zrouter.budget", r#"{"requestsPerMinute":10}"#).unwrap();
+        assert!(set_codex_trial(&state,true,"trial").await.is_err());
+        state.db.set_setting("zrouter.budget", "{}").unwrap();
+        set_codex_trial(&state,true,"trial").await.unwrap();
+        assert!(active());
+        set_codex_trial(&state,false,"trial").await.unwrap();
+        assert!(!active());
+        set_codex_trial(&state,true,"trial").await.unwrap();
+        assert!(active());
+        restore_and_stop(&state).await.unwrap();
+        assert!(crate::proxy::codex_ws::selected().is_none());
+        assert_eq!(std::fs::read_to_string(&codex).unwrap(),original);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial]
     async fn stop_restores_codex_and_gemini_connections() {

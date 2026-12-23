@@ -1,8 +1,8 @@
-# Zrouter V3.0.1
+# Zrouter V3.0.4
 
 Zrouter 是运行在 macOS 和 Windows 上的本地 AI 请求路由器。你可以为 Claude Code、Codex CLI 和 Gemini CLI 分别设置主线路与备用线路，按模型分流，也可以单独测试第三方 API 的模型特征，无需接管客户端。
 
-**V3.0.1 延续 V3.0.0 的长对话网络流量优化能力，并重点完成流量统计准确性、网络异常处理、诊断导出隐私脱敏、真实 TTFT 与完整 24 小时趋势图修复。** 建连失败（DNS/TCP/TLS/证书）不再误将整包计入上传量，所有诊断与日志导出统一脱敏并保持报告内匿名句柄关联。
+**V3.0.4 重点解决官方额度与第三方路由切换后的超大上下文 413 失败、历史图片重复上传及流量浪费问题：** 按供应商/账号/端点学习 HTTP 413 请求体上限（区分 MB/MiB、线上压缩体积与解压后校验，无损压缩已达标时绝不提前降画质，64 MB 预留安全目标 56.96 MB）、跨请求本地拦截重复 413 大包（0 B 上传）、提供默认关闭且需显式授权的历史图片分级压缩与强关联结构化摘要替代（精准保护当前轮原图与工具返回截图，绝不按位置/字数误匹配无关回复），并修复 V3.0.3 长连接模式下的官方/路由会话桶兼容、切线即时关闭旧 WebSocket 与跨重启持久化的 `previous_response_id` 归属隔离（HTTP 与 WebSocket 共享同一保护机制；官方直连与路由切换需重启已打开的客户端或使用 `codex resume` 续接）。
 
 [下载安装包与 SHA-256 校验值](https://github.com/zxa1one/Zrouter/releases/latest) · [更新日志](CHANGELOG.md) · [使用指南](#使用) · [模型鉴真](#模型鉴真) · [源码与打包](#源码与打包)
 
@@ -10,8 +10,8 @@ Zrouter 是运行在 macOS 和 Windows 上的本地 AI 请求路由器。你可�
 
 | 平台 | 在 Release 的 Assets 中选择 | 安装说明 |
 | --- | --- | --- |
-| macOS 12+ · Apple Silicon | `Zrouter-3.0.1-macos-arm64.dmg` | 将应用拖入「应用程序」。使用 ad hoc 签名，未经 Apple 公证。 |
-| Windows 10 / 11 · x64 | `Zrouter-3.0.1-windows-x64-setup.exe` | 按当前用户安装，依赖 Microsoft Edge WebView2。安装包未签名。 |
+| macOS 12+ · Apple Silicon | `Zrouter-3.0.4-macOS-arm64.dmg` | 将应用拖入「应用程序」。使用 ad hoc 签名，未经 Apple 公证。 |
+| Windows 10 / 11 · x64 | `Zrouter-3.0.4-windows-x64-setup.exe` | 按当前用户安装，依赖 Microsoft Edge WebView2。安装包未签名。 |
 
 从 V3.0.0 或 v1.2.0 升级时，先断开接管，确认客户端配置已恢复，再完全退出旧版。备份数据目录（macOS 为 `~/.zrouter`，Windows 为 `%USERPROFILE%\.zrouter`）后安装新版。首次启动会自动执行幂等数据库迁移（`schema_version = 3`），原有线路、密钥、配置与历史记录完整保留；V3.0.0 历史失败估算行保持原值并单独归入估算口径，不会伪造篡改。请妥善保管备份。
 

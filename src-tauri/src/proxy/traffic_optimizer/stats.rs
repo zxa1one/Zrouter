@@ -188,6 +188,7 @@ pub struct RequestTrafficAccumulator {
     pub session_id: String,
     pub provider_id: String,
     pub provider_name: String,
+    pub auth_endpoint_scope: String,
     pub model: String,
     pub protocol: String,
     /// 应用层原始请求字节（每个逻辑请求仅设定一次）
@@ -351,6 +352,37 @@ impl RequestTrafficAccumulator {
             ttfb_ms: None,
             created_at: chrono::Utc::now().timestamp(),
         });
+    }
+
+    /// 本地超限防重复拦截登记（0 B 上传，实测确认未发出正文，失败绝不计正节省）。
+    pub fn record_local_oversize_block(
+        &mut self,
+        provider_id: &str,
+        prepared_bytes: u64,
+        summary: &str,
+    ) {
+        let tel = SendTelemetry {
+            prepared_body_bytes: prepared_bytes,
+            delivered_body_bytes: 0,
+            stale_retry_body_bytes: 0,
+            upload_certainty: UploadCertainty::Confirmed,
+            failure_stage: FailureStage::PreSend,
+            error_source: ErrorSource::LocalTransport,
+            detailed_error_class: "payload_too_large_blocked_locally".to_owned(),
+            connect_ms: None,
+            upload_ms: None,
+            ttfb_ms: None,
+            is_local_network_error: false,
+        };
+        self.record_wire_send_outcome(
+            provider_id,
+            AttemptKind::Primary,
+            "identity",
+            &tel,
+            413,
+            "payload_too_large_blocked_locally",
+            summary,
+        );
     }
 
     /// 兼容旧调用与单测：登记一次已知完整发送的尝试。
@@ -960,6 +992,7 @@ struct StreamObserverState {
     app_handle: Option<tauri::AppHandle>,
     accumulator: Option<RequestTrafficAccumulator>,
     pending_commit: Option<PendingIncrementalCommit>,
+    auth_endpoint_scope: String,
     protocol: String,
     status_code: u16,
     is_sse: bool,
@@ -1013,7 +1046,11 @@ impl StreamObserverState {
                     self.sse_line_buf.push(b);
                 }
             }
-        } else if !self.is_sse && self.pending_commit.is_some() && !self.json_overflowed {
+        } else if !self.is_sse
+            && (self.pending_commit.is_some()
+                || (self.is_responses_protocol && !self.auth_endpoint_scope.is_empty()))
+            && !self.json_overflowed
+        {
             if self.json_buf.len() + chunk.len() <= MAX_RESPONSE_CAPTURE_FOR_CHAIN {
                 self.json_buf.extend_from_slice(chunk);
             } else {
@@ -1062,8 +1099,9 @@ impl StreamObserverState {
             self.saw_effective_output = true;
         }
 
-        // 2. 终态与错误事件检测（严禁在 response.created 阶段记录可提交的 response_id！）
-        if !data.contains("response.completed")
+        // 2. 终态、错误事件与 response_id 归属追踪（严禁在 response.created 阶段提交增量链！）
+        if !data.contains("response.created")
+            && !data.contains("response.completed")
             && !data.contains("response.failed")
             && !data.contains("response.incomplete")
             && !data.contains("\"error\"")
@@ -1075,8 +1113,36 @@ impl StreamObserverState {
         };
         let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
         match ev_type {
+            "response.created" => {
+                if !self.auth_endpoint_scope.is_empty() {
+                    if let Some(id) = val
+                        .pointer("/response/id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.optimizer.response_provenance.record_persisted(
+                            Some(self.db.as_ref()),
+                            id,
+                            &self.auth_endpoint_scope,
+                        );
+                    }
+                }
+            }
             "response.completed" => {
                 if let Some(resp) = val.get("response") {
+                    if !self.auth_endpoint_scope.is_empty() {
+                        if let Some(id) = resp
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.optimizer.response_provenance.record_persisted(
+                                Some(self.db.as_ref()),
+                                id,
+                                &self.auth_endpoint_scope,
+                            );
+                        }
+                    }
                     let status_ok = resp
                         .get("status")
                         .and_then(Value::as_str)
@@ -1152,6 +1218,13 @@ impl StreamObserverState {
                                 .and_then(Value::as_str)
                                 .filter(|s| !s.is_empty())
                             {
+                                if !self.auth_endpoint_scope.is_empty() {
+                                    self.optimizer.response_provenance.record_persisted(
+                                        Some(self.db.as_ref()),
+                                        id,
+                                        &self.auth_endpoint_scope,
+                                    );
+                                }
                                 self.completed_response_id = Some(id.to_owned());
                                 if let Some(out) = val.get("output").and_then(Value::as_array) {
                                     self.completed_output = out.clone();
@@ -1266,6 +1339,7 @@ pub fn attach_response_observer(
     let headers = response.headers().clone();
     let is_sse = response.is_sse();
     let protocol = accumulator.protocol.clone();
+    let auth_endpoint_scope = accumulator.auth_endpoint_scope.clone();
     let is_responses_protocol = protocol == "openai_responses";
     let content_encoding = content_encoding::get_content_encoding(&headers);
     let started_at = accumulator
@@ -1282,6 +1356,7 @@ pub fn attach_response_observer(
         app_handle,
         accumulator: Some(accumulator),
         pending_commit,
+        auth_endpoint_scope,
         protocol,
         status_code: status.as_u16(),
         is_sse,

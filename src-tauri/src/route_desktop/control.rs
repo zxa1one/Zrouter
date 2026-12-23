@@ -194,10 +194,20 @@ pub(super) async fn z_set_primary(
     if id == DIRECT_BACKUP || !state.db.provider_exists(&id, &app)? {
         return Err("线路不存在。".into());
     }
-    controller::set_route(&state, &app, &id).await?;
+    let previous = crate::proxy::codex_ws::selected();
+    if app == AppType::Codex && controller::app_mode_view(&state, &app)?.attached {
+        crate::proxy::codex_ws::select_for_attach(&state.db, &app, &id).await;
+    }
+    if let Err(e) = controller::set_route(&state, &app, &id).await {
+        if app == AppType::Codex { crate::proxy::codex_ws::select(previous); }
+        return Err(e);
+    }
     state.db.set_setting(&primary_key(&app), &id)?;
     if switch_virtual_route(&app, &id) {
         state.db.advance_route_revision(&app);
+        if app == AppType::Codex {
+            crate::proxy::codex_ws::notify_route_changed();
+        }
         let provider = state
             .db
             .get_provider_by_id(&id, &app)?
@@ -229,11 +239,23 @@ pub(super) async fn use_spare(state: &AppState, app: &AppType, id: &str) -> Resu
             return Err("请先解除所选线路的熔断。".into());
         }
     }
+    let previous_ws = crate::proxy::codex_ws::selected();
+    if *app == AppType::Codex && controller::app_mode_view(state, app)?.attached {
+        crate::proxy::codex_ws::select_for_attach(&state.db, app, id).await;
+    }
     if controller::app_mode_view(state, app)?.attached {
-        controller::set_route(state, app, id).await?;
+        if let Err(e) = controller::set_route(state, app, id).await {
+            if *app == AppType::Codex {
+                crate::proxy::codex_ws::select(previous_ws);
+            }
+            return Err(e);
+        }
     }
     if switch_virtual_route(app, id) {
         state.db.advance_route_revision(app);
+        if *app == AppType::Codex {
+            crate::proxy::codex_ws::notify_route_changed();
+        }
         state.proxy_service.set_active_target(app, &provider).await;
     }
     Ok(())
@@ -732,6 +754,8 @@ pub(super) async fn z_desktop(
             "id": app.as_str(), "attached": mode.attached, "pendingRecovery": backup::exists(app.as_str()),
             "detected": paths.iter().any(|p| p.is_file()), "paths": paths, "overridePath": override_path,
             "primaryId": primary(&state, &app)?, "activeId": mode.route_provider_id,
+            "wsTrial": app == AppType::Codex && crate::proxy::codex_ws::selected().is_some(),
+            "wsConnected": app == AppType::Codex && crate::proxy::codex_ws::connected(),
         }));
     }
     for row in &prefs.custom {

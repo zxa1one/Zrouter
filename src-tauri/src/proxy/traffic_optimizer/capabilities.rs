@@ -581,22 +581,19 @@ impl CapabilityRegistry {
         }
     }
 
-    /// 评估当前作用域下某能力是否可用，并在需要探测时进行单飞并发合并。
-    pub fn evaluate_and_acquire_probe(
-        self: &Arc<Self>,
+    /// 只读判定，图片处理阶段不能抢占文件上传探测租约。
+    pub(crate) fn known_gate(
+        &self,
         scope: &CapabilityScope,
         capability: CapabilityKind,
-    ) -> (CapabilityGate, Option<ProbeLease>) {
-        let now = chrono::Utc::now().timestamp();
-        let exact_key = scope.scope_key_for(capability);
-
+    ) -> Option<CapabilityGate> {
         // 1. 用户手动策略永远最高优先级（支持精确作用域和端点级作用域）
         if let Ok(manual_guard) = self.manual.lock() {
             for k in scope.manual_lookup_keys(capability) {
                 if let Some(ov) = manual_guard.get(&(k, capability)) {
                     return match ov.decision {
-                        ManualDecision::Deny => (CapabilityGate::Blocked("manual_deny"), None),
-                        ManualDecision::Allow => (CapabilityGate::Allowed, None),
+                        ManualDecision::Deny => Some(CapabilityGate::Blocked("manual_deny")),
+                        ManualDecision::Allow => Some(CapabilityGate::Allowed),
                     };
                 }
             }
@@ -607,24 +604,40 @@ impl CapabilityRegistry {
             .auto
             .lock()
             .ok()
-            .and_then(|g| g.get(&(exact_key.clone(), capability)).cloned());
+            .and_then(|g| g.get(&(scope.scope_key_for(capability), capability)).cloned());
 
         match auto_rec {
             Some(rec) if rec.state == AutoState::Supported => {
-                return (CapabilityGate::Allowed, None);
+                return Some(CapabilityGate::Allowed);
             }
             Some(rec) if rec.state == AutoState::Unsupported => {
-                return (CapabilityGate::Blocked("auto_unsupported"), None);
+                return Some(CapabilityGate::Blocked("auto_unsupported"));
             }
             Some(rec) if rec.state == AutoState::Cooldown => {
-                if rec.cooldown_until.is_some_and(|until| now < until) {
-                    return (CapabilityGate::Blocked("auto_cooldown"), None);
+                if rec.cooldown_until
+                    .is_some_and(|until| chrono::Utc::now().timestamp() < until)
+                {
+                    return Some(CapabilityGate::Blocked("auto_cooldown"));
                 }
                 // 冷却期已过，允许单飞重新探测
             }
             _ => {}
         }
+        None
+    }
 
+    /// 评估当前作用域下某能力是否可用，并在需要探测时进行单飞并发合并。
+    pub fn evaluate_and_acquire_probe(
+        self: &Arc<Self>,
+        scope: &CapabilityScope,
+        capability: CapabilityKind,
+    ) -> (CapabilityGate, Option<ProbeLease>) {
+        if let Some(gate) = self.known_gate(scope, capability) {
+            return (gate, None);
+        }
+
+        let now = chrono::Utc::now().timestamp();
+        let exact_key = scope.scope_key_for(capability);
         // 3. 未知或冷却到期：单飞并发探测合并（同一时间仅放行 1 个并发请求做探测）
         if let Ok(mut flight) = self.in_flight.lock() {
             let key = (exact_key, capability);
@@ -814,6 +827,28 @@ pub fn mask_identifier(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspecting_file_support_never_consumes_a_probe_or_overrides_manual_choice() {
+        let registry = Arc::new(CapabilityRegistry::default());
+        let scope = CapabilityScope::build(
+            "p1", "https://example.test/v1/responses", "a", "openai_responses", "test",
+        );
+        let cap = CapabilityKind::FilesApi;
+        assert!(registry.known_gate(&scope, cap).is_none());
+        let (gate, lease) = registry.evaluate_and_acquire_probe(&scope, cap);
+        assert!(matches!(gate, CapabilityGate::NeedsProbe));
+        assert!(lease.is_some());
+        drop(lease);
+        let key = scope.scope_key_for(cap);
+        registry.mark_auto_unsupported(None, &key, cap, Some(404), "missing");
+        assert!(matches!(
+            registry.known_gate(&scope, cap),
+            Some(CapabilityGate::Blocked("auto_unsupported"))
+        ));
+        registry.set_manual_override(None, &key, cap, Some(ManualDecision::Allow), "ok").unwrap();
+        assert!(matches!(registry.known_gate(&scope, cap), Some(CapabilityGate::Allowed)));
+    }
 
     #[test]
     fn manual_override_wins_and_persists_across_restart() {

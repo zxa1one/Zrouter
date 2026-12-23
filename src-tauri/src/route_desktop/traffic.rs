@@ -13,9 +13,10 @@ use crate::{
             sanitize_alert_entry, sanitize_diagnostic_value, sanitize_session_ranking_entry,
             ReportAnonymizer,
         },
+        size_guard::{PayloadLimitStore, ResponseIdProvenance},
         redact_session_id_for_storage, ImageOptimizationPreview, RequestOutcome, TrafficLogRecord,
         TrafficOptimizer, TrafficOptimizerConfig, DATA_SAVER_QUALITY_NOTICE,
-        REMOTE_FILES_RETENTION_NOTICE,
+        OVERSIZE_OPTIMIZATION_NOTICE, REMOTE_FILES_RETENTION_NOTICE,
     },
     AppState,
 };
@@ -209,6 +210,8 @@ pub fn ensure_schema(db: &Database) -> Result<(), String> {
         tx.commit().map_err(|e| format!("提交流量迁移事务失败: {e}"))?;
     }
     CapabilityRegistry::ensure_schema(db)?;
+    PayloadLimitStore::ensure_schema(db)?;
+    ResponseIdProvenance::ensure_schema(db)?;
     Ok(())
 }
 
@@ -1528,6 +1531,30 @@ pub fn query_stats_range(db: &Database, range: &str, app_filter: &str) -> Result
         "app": by_app.first().cloned().unwrap_or(Value::Null),
     });
 
+    let payload_limits_views: Vec<Value> = opt
+        .payload_limits
+        .list_all()
+        .into_iter()
+        .map(|rec| {
+            // 仅暴露脱敏后的作用域展示标签（不含账号哈希或敏感原文）
+            let short_scope = rec
+                .auth_endpoint_scope
+                .split('|')
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" · ");
+            json!({
+                "scopeLabel": short_scope,
+                "limitBytes": rec.limit_bytes,
+                "safeTargetBytes": rec.safe_target_bytes(),
+                "enforcementStage": rec.enforcement_stage.as_str(),
+                "enforcementStageLabel": rec.enforcement_stage.label_zh(),
+                "isInferred": rec.is_inferred,
+                "updatedAt": rec.updated_at,
+            })
+        })
+        .collect();
+
     Ok(json!({
         "days": days,
         "range": normalized_range,
@@ -1556,8 +1583,10 @@ pub fn query_stats_range(db: &Database, range: &str, app_filter: &str) -> Result
         "cache": opt.cache_snapshot(),
         "config": active_cfg,
         "capabilities": opt.capabilities.list_status_views(),
+        "payloadLimits": payload_limits_views,
         "remoteFilesRetentionNotice": REMOTE_FILES_RETENTION_NOTICE,
         "dataSaverQualityNotice": DATA_SAVER_QUALITY_NOTICE,
+        "oversizeOptimizationNotice": OVERSIZE_OPTIMIZATION_NOTICE,
         "alerts": active_alerts(),
     }))
 }
@@ -1619,6 +1648,16 @@ fn build_current_provider_context(
                 || v.scope_key.starts_with(&format!("{}|", provider.id))
         })
         .collect();
+    let learned_payload_limit = opt.payload_limits.get(&auth_endpoint_scope).map(|rec| {
+        json!({
+            "limitBytes": rec.limit_bytes,
+            "safeTargetBytes": rec.safe_target_bytes(),
+            "enforcementStage": rec.enforcement_stage.as_str(),
+            "enforcementStageLabel": rec.enforcement_stage.label_zh(),
+            "isInferred": rec.is_inferred,
+            "updatedAt": rec.updated_at,
+        })
+    });
     Some(json!({
         "app": target_app.as_str(),
         "providerId": provider.id,
@@ -1628,6 +1667,7 @@ fn build_current_provider_context(
         "basePath": scope.base_path,
         "authEndpointScope": auth_endpoint_scope,
         "filesAuthorizedForCurrentScope": files_authorized,
+        "learnedPayloadLimit": learned_payload_limit,
         "effectivePolicy": {
             "mode": policy.mode.as_str(),
             "incrementalContext": policy.incremental_context,
@@ -1645,6 +1685,9 @@ fn build_current_provider_context(
                 BodyCompressionMode::Off => "off",
             },
             "largeRequestRetryGuard": policy.large_request_retry_guard,
+            "oversizeGuardEnabled": policy.oversize_guard_enabled,
+            "allowOversizeLossyCompression": policy.allow_oversize_lossy_compression,
+            "allowOversizeSummaryReplacement": policy.allow_oversize_summary_replacement,
         },
         "capabilities": provider_caps,
     }))
@@ -1807,6 +1850,7 @@ pub fn export_sanitized_diagnostics(
         "rankings": rankings,
         "trend24hMeta": stats["trend24hMeta"],
         "capabilities": capabilities,
+        "payloadLimits": stats["payloadLimits"],
         "cache": stats["cache"],
         "alerts": alerts,
         "recentRequests": recent_sanitized,
@@ -1819,6 +1863,8 @@ pub fn export_sanitized_diagnostics(
 pub fn reset_all_auto_capabilities(db: &Database) -> Result<(usize, Vec<CapabilityStatusView>), String> {
     let opt = TrafficOptimizer::global();
     let cleared = opt.capabilities.reset_all_auto(Some(db))?;
+    opt.payload_limits.clear_all(Some(db));
+    opt.oversize_rejections.clear();
     Ok((cleared, opt.capabilities.list_status_views()))
 }
 

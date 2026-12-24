@@ -2,6 +2,20 @@
 
 本文件记录 Zrouter 各正式版本的核心变更、兼容性说明以及升级/回滚指引。
 
+## V3.0.5（包版本 `3.0.5`）
+
+### Codex 同一会话「官方直连 ↔ 第三方路由」双向切换无缝兼容
+
+1. **Codex 离线会话兼容自动修复与手动全量修复（`route_desktop/codex_session_repair.rs` / `route_desktop.rs` / `ui/app.js`）**
+   - 彻底解决通过 Zrouter 第三方线路触发 Codex 远程压缩后，切回官方直连出现 `The encrypted content for item cmp_... could not be verified. Reason: Encrypted content could not be decrypted or parsed.` 的问题。
+   - 在断开 Codex 接管、停止路由或退出恢复时，自动扫描最近 30 天内活跃的 Codex rollout 文件（带 3 秒时间预算，不阻塞退出），将结构化 `compacted.payload.replacement_history` 与 `response_item.payload` 中的 `ccswitch-compaction-v1:` 压缩密文还原为官方直连与所有 Zrouter 线路通用的标准摘要消息，并同步清理远程压缩专属 metadata 与第三方 `ccswitch-*` 思维链密文。
+   - **严格保索引安全写入**：逐行 JSON 校验后通过行末空白填充保持原字节长度与行数不变，确保 Codex `thread_history_1.sqlite` 的 `rollout_ordinal` 与 `rollout_byte_offset` 索引完全对齐；绝不改动 OpenAI 原生 `gAAAA...` 密文与普通对话文本；同目录临时文件 + `sync_all` + 原子替换，完全幂等。
+   - 在桌面端「客户端接入 → Codex CLI」卡片新增 **「修复会话兼容」** 按钮（`z_repair_codex_sessions`），支持随时一键全量扫描并修复 `sessions/` 与 `archived_sessions/` 下的历史会话。
+
+2. **Codex WebSocket 长连接密文整流与无感重试（`proxy/codex_ws.rs` / `proxy/opaque_state_rectifier.rs`）**
+   - 补齐「官方直连 → Zrouter WebSocket 长连接」方向的密文兼容：当 `response.create` 携带异源 `compaction` / `reasoning` 密文或加密工具片段时，在收到首个有效输出前缓冲生命周期帧（`response.created` / `response.in_progress` / `response.queued`）。
+   - 若上游以 `invalid_encrypted_content`、`could not be verified` 或对未知压缩条目的 400/422 拒收，自动丢弃已缓冲生命周期帧、按 `opaque_state_rectifier` 规则整流历史并在同一 WebSocket 连接上无感重试；子 agent 加密任务不可解密时返回清晰中文错误提示；关闭整流开关时原样透传不重试。
+
 ## V3.0.4（包版本 `3.0.4`）
 
 ### 超大上下文请求体保护与跨路线切换兼容

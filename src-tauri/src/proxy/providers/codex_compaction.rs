@@ -80,7 +80,7 @@ pub(crate) fn decode_compaction_summary(encrypted_content: &str) -> Option<Strin
     String::from_utf8(bytes).ok()
 }
 
-fn is_ccswitch_envelope(encrypted_content: &str) -> bool {
+pub(crate) fn is_ccswitch_envelope(encrypted_content: &str) -> bool {
     encrypted_content.starts_with(CCSWITCH_ENVELOPE_PREFIX)
 }
 

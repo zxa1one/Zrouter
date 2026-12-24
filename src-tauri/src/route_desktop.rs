@@ -1,5 +1,6 @@
 mod authenticity;
 mod backup;
+pub(crate) mod codex_session_repair;
 pub(crate) mod diagnostics;
 pub(crate) mod balance;
 pub(crate) mod billing;
@@ -206,6 +207,14 @@ async fn z_codex_trial(state: State<'_, AppState>, enabled: bool, id: String) ->
     set_codex_trial(&state, enabled, &id).await
 }
 
+#[tauri::command]
+async fn z_repair_codex_sessions(
+) -> Result<codex_session_repair::CodexSessionRepairReport, String> {
+    tokio::task::spawn_blocking(codex_session_repair::repair_all_codex_sessions)
+        .await
+        .map_err(|e| format!("修复 Codex 会话失败：{e}"))
+}
+
 async fn set_codex_trial(state: &AppState, enabled: bool, id: &str) -> Result<(), String> {
     use crate::proxy::codex_ws;
     let _lock = LIFECYCLE.lock().await;
@@ -263,7 +272,23 @@ async fn detach(state: &AppState, app: &AppType) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     backup::restore(app.as_str())?;
-    if *app == AppType::Codex { crate::proxy::codex_ws::select(None); }
+    if *app == AppType::Codex {
+        crate::proxy::codex_ws::select(None);
+        if let Ok(report) = tokio::task::spawn_blocking(
+            codex_session_repair::repair_codex_sessions_for_detach,
+        )
+        .await
+        {
+            if report.repaired_files > 0 {
+                log::info!(
+                    "[CodexSessionRepair] 断开接管时自动修复 {} 个会话（{} 条压缩摘要，{} 条思维链密文）",
+                    report.repaired_files,
+                    report.repaired_compaction_items,
+                    report.repaired_reasoning_items
+                );
+            }
+        }
+    }
     clear_backup(state, app)
 }
 
@@ -855,6 +880,7 @@ pub fn run() {
             z_delete_client,
             z_restore_client,
             z_codex_trial,
+            z_repair_codex_sessions,
             z_preview,
             z_settings,
             shell::z_panel_data,
@@ -1681,5 +1707,78 @@ experimental_bearer_token = "fixture-original"
         assert!(!encrypted.to_string().contains("test-only-secret"));
         assert_eq!(secrets::open("line-a", encrypted.clone()).unwrap(), config);
         assert!(secrets::open("line-b", encrypted).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn detach_automatically_repairs_codex_compaction_rollouts() {
+        let home = crate::test_support::TempUserHome::new();
+        crate::settings::reload_settings().unwrap();
+        let codex = home.path().join(".codex/config.toml");
+        let original = "model = 'gpt-6.3-astra'\ncli_auth_credentials_store = 'file'\n";
+        crate::config::atomic_write_private(&codex, original.as_bytes()).unwrap();
+
+        let state = configured_state().await;
+        let app = AppType::Codex;
+        line(
+            &state,
+            &app,
+            "third-party",
+            "https://gateway.example.com/v1".into(),
+            "openai_responses",
+            "gpt-6.3-astra",
+        );
+        attach(&state, &app, "third-party").await.unwrap();
+
+        // 模拟路由期间 Codex 触发远程压缩并落盘了 ccswitch-compaction-v1 条目
+        let session_dir = home.path().join(".codex/sessions/2026/12/24");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let rollout = session_dir.join("rollout-2026-12-24T12-00-00-demo.jsonl");
+        let summary = "进度摘要：".to_string() + &"已经完成双向切换测试与配置检查。".repeat(25);
+        let encoded =
+            crate::proxy::providers::codex_compaction::encode_compaction_summary(&summary);
+        let line1 = format!(
+            "{}\n",
+            json!({ "type": "session_meta", "payload": { "id": "demo" } })
+        );
+        let line2 = format!(
+            "{}\n",
+            json!({
+                "type": "compacted",
+                "payload": {
+                    "message": "",
+                    "replacement_history": [
+                        { "type": "compaction", "id": "cmp_demo", "encrypted_content": encoded }
+                    ]
+                }
+            })
+        );
+        let line3 = format!(
+            "{}\n",
+            json!({
+                "type": "response_item",
+                "payload": { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "ok" }] }
+            })
+        );
+        let before = format!("{line1}{line2}{line3}");
+        std::fs::write(&rollout, &before).unwrap();
+
+        restore_and_stop(&state).await.unwrap();
+
+        let after = std::fs::read_to_string(&rollout).unwrap();
+        assert_eq!(after.len(), before.len(), "byte offsets must stay aligned");
+        assert!(!after.contains("ccswitch-compaction-v1:"));
+        let rows: Vec<Value> = after
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 3);
+        let item = &rows[1]["payload"]["replacement_history"][0];
+        assert_eq!(item["type"], "message");
+        assert_eq!(item["role"], "user");
+        assert!(item["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&summary));
     }
 }

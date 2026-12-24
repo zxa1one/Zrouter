@@ -2,8 +2,10 @@
 //! 消息级转换与 HTTP 共用历史摘要及无损图片处理，不修改上游自己的密文。
 use super::{
     browser_guard::ConnectionAddrs,
+    error::ProxyError,
     handler_context::RequestContext,
     http_client,
+    opaque_state_rectifier,
     providers::{self, CodexAdapter, ProviderAdapter},
     server::ProxyState,
     traffic_optimizer::{
@@ -14,6 +16,7 @@ use super::{
         },
         TrafficOptimizer,
     },
+    types::RectifierConfig,
     upstream_guard,
 };
 use crate::app_config::AppType;
@@ -319,6 +322,7 @@ async fn connect(state: &ProxyState, request: &mut Request, pin: &str) -> Option
         auth_endpoint_scope,
         session_id: header_session_id.unwrap_or_else(|| format!("ws-conn-{}", uuid::Uuid::new_v4())),
         optimizer: state.traffic_optimizer.clone(),
+        rectifier_config: ctx.rectifier_config.clone(),
     };
     let local = hyper::upgrade::on(request);
     let state = state.clone();
@@ -365,6 +369,7 @@ struct WsRelayMeta {
     auth_endpoint_scope: String,
     session_id: String,
     optimizer: std::sync::Arc<TrafficOptimizer>,
+    rectifier_config: RectifierConfig,
 }
 
 impl WsRelayMeta {
@@ -382,13 +387,30 @@ struct WsSentFrameMeta {
     prev_response_id: Option<String>,
 }
 
+/// 当 WS `response.create` 携带跨供应商密文状态（如官方直连产生的 `compaction` / `reasoning`）
+/// 时保留一份待整流快照：若上游在首个输出事件前以密文验签失败拒收，则在同条 WS 连接上
+/// 自动执行 `opaque_state_rectifier` 并无感重发一次。
+struct WsOpaqueRetry {
+    body: Value,
+    binary: bool,
+    trigger: bool,
+    rectified_once: bool,
+    buffered_lifecycle: Vec<Message>,
+}
+
 enum WsPrepareOutcome {
     Forward {
         msg: Message,
         trigger: bool,
         sent_meta: Option<WsSentFrameMeta>,
+        opaque_retry: Option<WsOpaqueRetry>,
     },
     LocalError(Message),
+}
+
+enum WsReplyAction {
+    ToClient(Vec<Message>),
+    ResendUpstream(Message),
 }
 
 use super::providers::codex_compaction as compact;
@@ -436,6 +458,7 @@ fn prepare_message_with_meta(
             msg,
             trigger: false,
             sent_meta: None,
+            opaque_retry: None,
         });
     }
     let opt_arc = meta
@@ -445,15 +468,19 @@ fn prepare_message_with_meta(
     let learned_limit = meta.and_then(|m| opt.payload_limits.get(&m.auth_endpoint_scope));
     let has_prev_id = raw.contains("previous_response_id");
     let has_image = raw.contains("data:image/");
+    let may_carry_opaque = meta.is_some_and(|m| m.rectifier_config.enabled)
+        && (raw.contains("reasoning") || raw.contains("encrypted_content"));
     let needs_json = raw.contains("compaction")
         || has_image
         || raw.contains("\\u")
+        || may_carry_opaque
         || (meta.is_some() && (has_prev_id || learned_limit.is_some() || raw.len() >= 65_536));
     if !needs_json {
         return Some(WsPrepareOutcome::Forward {
             msg,
             trigger: false,
             sent_meta: None,
+            opaque_retry: None,
         });
     }
     let mut body: Value = serde_json::from_str(raw).ok()?;
@@ -462,6 +489,7 @@ fn prepare_message_with_meta(
             msg,
             trigger: false,
             sent_meta: None,
+            opaque_retry: None,
         });
     }
 
@@ -620,6 +648,19 @@ fn prepare_message_with_meta(
         None
     };
 
+    let opaque_retry = meta
+        .is_some_and(|m| m.rectifier_config.enabled)
+        .then(|| {
+            opaque_state_rectifier::carries_opaque_state(&body).then(|| WsOpaqueRetry {
+                body: body.clone(),
+                binary,
+                trigger,
+                rectified_once: false,
+                buffered_lifecycle: Vec::new(),
+            })
+        })
+        .flatten();
+
     Some(WsPrepareOutcome::Forward {
         msg: if changed {
             encode_message(&body, binary)?
@@ -628,7 +669,99 @@ fn prepare_message_with_meta(
         },
         trigger,
         sent_meta,
+        opaque_retry,
     })
+}
+
+fn ws_unreadable_agent_task_event() -> Value {
+    let ProxyError::UpstreamError { body: Some(body), .. } =
+        opaque_state_rectifier::unreadable_agent_task_error()
+    else {
+        return serde_json::json!({
+            "type": "error",
+            "status": 400,
+            "error": {
+                "type": "invalid_request_error",
+                "code": "unreadable_encrypted_agent_task",
+                "message": "The sub-agent task was encrypted by another provider."
+            }
+        });
+    };
+    let error = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("error").cloned())
+        .unwrap_or_else(|| serde_json::json!({ "message": body }));
+    serde_json::json!({
+        "type": "error",
+        "status": 400,
+        "error": error,
+    })
+}
+
+fn ws_opaque_rejection(
+    event: &Value,
+    request: &Value,
+    config: &RectifierConfig,
+) -> Option<opaque_state_rectifier::OpaqueStateRejection> {
+    if !config.enabled {
+        return None;
+    }
+    let response = event.get("response").unwrap_or(event);
+    let error_obj = response.get("error").unwrap_or(response);
+    if let Some(proxy_err) = opaque_state_rectifier::in_stream_rejection(error_obj, request) {
+        return opaque_state_rectifier::detect_opaque_state_rejection(
+            &proxy_err,
+            config,
+            Some(request),
+            true,
+        );
+    }
+    // 非官方网关对无法识别的官方压缩条目可能只回通用 400/422 错误，复用 rectifier 的压缩回退判定。
+    let status = event
+        .get("status")
+        .and_then(Value::as_u64)
+        .and_then(|s| u16::try_from(s).ok())
+        .or_else(|| {
+            (error_obj.get("type").and_then(Value::as_str) == Some("invalid_request_error"))
+                .then_some(400)
+        })
+        .unwrap_or(500);
+    let proxy_err = ProxyError::UpstreamError {
+        status,
+        body: Some(serde_json::json!({ "error": error_obj }).to_string()),
+    };
+    opaque_state_rectifier::detect_opaque_state_rejection(&proxy_err, config, Some(request), true)
+}
+
+fn record_lifecycle_provenance(
+    msgs: &[Message],
+    meta: Option<&WsRelayMeta>,
+    db: Option<&crate::Database>,
+) {
+    let Some(m) = meta else {
+        return;
+    };
+    for msg in msgs {
+        let Ok(raw) = msg.to_text() else {
+            continue;
+        };
+        if !raw.contains("response.created") {
+            continue;
+        }
+        if let Ok(ev) = serde_json::from_str::<Value>(raw) {
+            if ev.get("type").and_then(Value::as_str) == Some("response.created") {
+                if let Some(resp_id) = ev
+                    .get("response")
+                    .and_then(|r| r.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    m.optimizer
+                        .response_provenance
+                        .record_persisted(db, resp_id, &m.auth_endpoint_scope);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -636,7 +769,10 @@ fn reply_messages(
     msg: Message,
     bridge: &mut Option<compact::NativeCompactionState>,
 ) -> Option<Vec<Message>> {
-    reply_messages_with_meta(msg, bridge, None, None, &mut None)
+    match reply_messages_with_meta(msg, bridge, None, None, &mut None, &mut None)? {
+        WsReplyAction::ToClient(msgs) => Some(msgs),
+        WsReplyAction::ResendUpstream(_) => None,
+    }
 }
 
 fn reply_messages_with_meta(
@@ -645,12 +781,14 @@ fn reply_messages_with_meta(
     meta: Option<&WsRelayMeta>,
     db: Option<&crate::Database>,
     last_sent: &mut Option<WsSentFrameMeta>,
-) -> Option<Vec<Message>> {
+    opaque_retry: &mut Option<WsOpaqueRetry>,
+) -> Option<WsReplyAction> {
     let raw_text = match msg.to_text() {
         Ok(t) => t,
-        Err(_) => return Some(vec![msg]),
+        Err(_) => return Some(WsReplyAction::ToClient(vec![msg])),
     };
     let need_parse = bridge.is_some()
+        || opaque_retry.is_some()
         || (meta.is_some()
             && (raw_text.contains("response.created")
                 || raw_text.contains("response.completed")
@@ -658,12 +796,63 @@ fn reply_messages_with_meta(
                 || raw_text.contains("\"error\"")
                 || size_guard::is_payload_too_large_error_text(raw_text)));
     if !need_parse {
-        return Some(vec![msg]);
+        return Some(WsReplyAction::ToClient(vec![msg]));
     }
     let Ok(event) = serde_json::from_slice::<Value>(raw_text.as_bytes()) else {
-        return Some(vec![msg]);
+        return Some(WsReplyAction::ToClient(vec![msg]));
     };
     let ev_type = event.get("type").and_then(Value::as_str).unwrap_or("");
+
+    // 首包输出前若存在待整流上下文，先拦截生命周期帧与密文拒绝事件。
+    let mut prefix_msgs: Vec<Message> = Vec::new();
+    if let Some(retry) = opaque_retry.as_mut() {
+        match ev_type {
+            "response.created" | "response.in_progress" | "response.queued" => {
+                retry.buffered_lifecycle.push(msg);
+                return Some(WsReplyAction::ToClient(Vec::new()));
+            }
+            "error" | "response.failed"
+                if !size_guard::is_payload_too_large_error_text(raw_text) =>
+            {
+                let config = meta
+                    .map(|m| m.rectifier_config.clone())
+                    .unwrap_or_default();
+                if let Some(rejection) = ws_opaque_rejection(&event, &retry.body, &config) {
+                    if !retry.rectified_once {
+                        let rectified =
+                            opaque_state_rectifier::rectify_opaque_state(&mut retry.body, rejection);
+                        if rectified.applied {
+                            retry.buffered_lifecycle.clear();
+                            retry.rectified_once = true;
+                            *bridge = retry
+                                .trigger
+                                .then(compact::NativeCompactionState::default);
+                            let resent = encode_message(&retry.body, retry.binary)?;
+                            return Some(WsReplyAction::ResendUpstream(resent));
+                        }
+                    }
+                    if opaque_state_rectifier::carries_encrypted_agent_task(&retry.body) {
+                        let binary = retry.binary;
+                        *opaque_retry = None;
+                        *bridge = None;
+                        let err_ev = ws_unreadable_agent_task_event();
+                        return Some(WsReplyAction::ToClient(vec![encode_message(
+                            &err_ev, binary,
+                        )?]));
+                    }
+                }
+                if let Some(done) = opaque_retry.take() {
+                    prefix_msgs = done.buffered_lifecycle;
+                }
+            }
+            _ => {
+                if let Some(done) = opaque_retry.take() {
+                    record_lifecycle_provenance(&done.buffered_lifecycle, meta, db);
+                    prefix_msgs = done.buffered_lifecycle;
+                }
+            }
+        }
+    }
 
     // 记录响应归属、学习上游 WS 超限 413、并在成功时放宽过期限制
     if let Some(m) = meta {
@@ -731,7 +920,10 @@ fn reply_messages_with_meta(
                 }
                 *bridge = None;
                 let out_ev = size_guard::build_ws_413_error_event(&err_msg);
-                return Some(vec![encode_message(&out_ev, msg.is_binary())?]);
+                return Some(WsReplyAction::ToClient(vec![encode_message(
+                    &out_ev,
+                    msg.is_binary(),
+                )?]));
             }
         } else if matches!(ev_type, "response.failed" | "response.incomplete" | "response.cancelled" | "error") {
             if let Some(sent) = last_sent.take() {
@@ -746,7 +938,8 @@ fn reply_messages_with_meta(
     }
 
     let Some(state) = bridge.as_mut() else {
-        return Some(vec![msg]);
+        prefix_msgs.push(msg);
+        return Some(WsReplyAction::ToClient(prefix_msgs));
     };
     let terminal = matches!(
         ev_type,
@@ -761,11 +954,16 @@ fn reply_messages_with_meta(
         *bridge = None;
     }
     match converted {
-        None => Some(vec![msg]),
-        Some(events) => events
-            .iter()
-            .map(|v| encode_message(v, msg.is_binary()))
-            .collect(),
+        None => {
+            prefix_msgs.push(msg);
+            Some(WsReplyAction::ToClient(prefix_msgs))
+        }
+        Some(events) => {
+            for v in &events {
+                prefix_msgs.push(encode_message(v, msg.is_binary())?);
+            }
+            Some(WsReplyAction::ToClient(prefix_msgs))
+        }
     }
 }
 
@@ -794,6 +992,7 @@ where
     let meta = std::sync::Arc::new(meta);
     let mut bridge = None;
     let mut last_sent: Option<WsSentFrameMeta> = None;
+    let mut opaque_retry: Option<WsOpaqueRetry> = None;
     loop {
         tokio::select! {
             frame=client.next()=>{
@@ -812,11 +1011,13 @@ where
                         match prepared {
                             WsPrepareOutcome::LocalError(err_msg) => {
                                 // 本地拦截超限或跨线响应引用：不向远端发送任何字节，直接回送清晰错误事件
+                                opaque_retry = None;
                                 client.send(err_msg).await.ok()?;
                             }
-                            WsPrepareOutcome::Forward { msg, trigger, sent_meta } => {
+                            WsPrepareOutcome::Forward { msg, trigger, sent_meta, opaque_retry: retry } => {
                                 if trigger {bridge=Some(compact::NativeCompactionState::default());}
                                 last_sent = sent_meta;
+                                opaque_retry = retry;
                                 upstream.send(msg).await.ok()?;
                             }
                         }
@@ -889,14 +1090,22 @@ where
                         return Some(());
                     }
                     Message::Text(_)|Message::Binary(_)=>{
-                        for msg in reply_messages_with_meta(
+                        match reply_messages_with_meta(
                             frame,
                             &mut bridge,
                             Some(meta.as_ref()),
                             Some(state.db.as_ref()),
                             &mut last_sent,
+                            &mut opaque_retry,
                         )? {
-                            client.send(msg).await.ok()?;
+                            WsReplyAction::ToClient(msgs) => {
+                                for msg in msgs {
+                                    client.send(msg).await.ok()?;
+                                }
+                            }
+                            WsReplyAction::ResendUpstream(rectified_msg) => {
+                                upstream.send(rectified_msg).await.ok()?;
+                            }
                         }
                     }
                     _=>{}
@@ -1019,6 +1228,239 @@ mod bridge_tests {
                 vec![frame]
             );
             assert!(bridge.is_none());
+        }
+    }
+
+    fn test_ws_meta(rectifier_enabled: bool) -> WsRelayMeta {
+        WsRelayMeta {
+            provider_id: "p-third-party".to_string(),
+            provider_name: "ThirdParty".to_string(),
+            auth_endpoint_scope: "scope-third-party".to_string(),
+            session_id: "sess-1".to_string(),
+            optimizer: std::sync::Arc::new(TrafficOptimizer::default()),
+            rectifier_config: RectifierConfig {
+                enabled: rectifier_enabled,
+                ..RectifierConfig::default()
+            },
+        }
+    }
+
+    #[test]
+    fn ws_rectifies_foreign_compaction_and_reasoning_on_rejection_and_retries() {
+        let meta = test_ws_meta(true);
+        let original = json!({
+            "type": "response.create",
+            "store": false,
+            "input": [
+                { "type": "compaction", "id": "cmp_official", "encrypted_content": "gAAAAABofficial-blob" },
+                { "type": "reasoning", "id": "rs_official", "summary": [], "encrypted_content": "gAAAAABofficial-rs" },
+                { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "继续上次的工作" }] }
+            ]
+        });
+        let prepared = prepare_message_with_meta(
+            Message::text(original.to_string()),
+            "ws:test",
+            Some(&meta),
+        )
+        .unwrap();
+        let WsPrepareOutcome::Forward {
+            mut opaque_retry,
+            mut sent_meta,
+            ..
+        } = prepared
+        else {
+            panic!("expected Forward");
+        };
+        assert!(opaque_retry.is_some());
+        let mut bridge = None;
+
+        // 上游先回 response.created，再在输出前以密文验签失败拒收
+        let created = Message::text(
+            json!({ "type": "response.created", "response": { "id": "resp_bad_1" } }).to_string(),
+        );
+        match reply_messages_with_meta(
+            created,
+            &mut bridge,
+            Some(&meta),
+            None,
+            &mut sent_meta,
+            &mut opaque_retry,
+        )
+        .unwrap()
+        {
+            WsReplyAction::ToClient(msgs) => assert!(msgs.is_empty(), "created should be buffered"),
+            WsReplyAction::ResendUpstream(_) => panic!("unexpected resend on created"),
+        }
+
+        let failed = Message::text(
+            json!({
+                "type": "response.failed",
+                "response": {
+                    "id": "resp_bad_1",
+                    "status": "failed",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "invalid_encrypted_content",
+                        "message": "The encrypted content for item cmp_official could not be verified."
+                    }
+                }
+            })
+            .to_string(),
+        );
+        let resent = match reply_messages_with_meta(
+            failed,
+            &mut bridge,
+            Some(&meta),
+            None,
+            &mut sent_meta,
+            &mut opaque_retry,
+        )
+        .unwrap()
+        {
+            WsReplyAction::ResendUpstream(msg) => msg,
+            WsReplyAction::ToClient(_) => panic!("expected transparent retry"),
+        };
+        let resent_body: Value = serde_json::from_str(resent.to_text().unwrap()).unwrap();
+        let input = resent_body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 2, "foreign reasoning stripped, compaction replaced");
+        assert_eq!(input[0]["type"], "message");
+        assert_eq!(
+            input[0]["content"][0]["text"],
+            compact::OPAQUE_COMPACTION_NOTE
+        );
+        assert_eq!(input[1]["content"][0]["text"], "继续上次的工作");
+
+        // 重试成功后，新的 response.created 与输出事件正常提交给客户端
+        let created_ok = Message::text(
+            json!({ "type": "response.created", "response": { "id": "resp_ok_2" } }).to_string(),
+        );
+        match reply_messages_with_meta(
+            created_ok.clone(),
+            &mut bridge,
+            Some(&meta),
+            None,
+            &mut sent_meta,
+            &mut opaque_retry,
+        )
+        .unwrap()
+        {
+            WsReplyAction::ToClient(msgs) => assert!(msgs.is_empty()),
+            WsReplyAction::ResendUpstream(_) => panic!("unexpected resend"),
+        }
+        let delta = Message::text(
+            json!({ "type": "response.output_text.delta", "delta": "好的" }).to_string(),
+        );
+        match reply_messages_with_meta(
+            delta.clone(),
+            &mut bridge,
+            Some(&meta),
+            None,
+            &mut sent_meta,
+            &mut opaque_retry,
+        )
+        .unwrap()
+        {
+            WsReplyAction::ToClient(msgs) => {
+                assert_eq!(msgs, vec![created_ok, delta]);
+            }
+            WsReplyAction::ResendUpstream(_) => panic!("unexpected resend"),
+        }
+        assert!(opaque_retry.is_none());
+        assert!(!meta
+            .optimizer
+            .response_provenance
+            .is_foreign("resp_ok_2", &meta.auth_endpoint_scope));
+    }
+
+    #[test]
+    fn ws_generic_400_with_unrecognized_compaction_only_replaces_compaction() {
+        let meta = test_ws_meta(true);
+        let original = json!({
+            "type": "response.create",
+            "store": false,
+            "input": [
+                { "type": "compaction", "id": "cmp_official", "encrypted_content": "gAAAAABofficial-blob" },
+                { "type": "reasoning", "id": "rs_own", "summary": [], "encrypted_content": "gAAAAABown-rs" },
+                { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "hi" }] }
+            ]
+        });
+        let WsPrepareOutcome::Forward {
+            mut opaque_retry,
+            mut sent_meta,
+            ..
+        } = prepare_message_with_meta(Message::text(original.to_string()), "ws:test", Some(&meta))
+            .unwrap()
+        else {
+            panic!("expected Forward");
+        };
+        let mut bridge = None;
+        let err = Message::text(
+            json!({
+                "type": "error",
+                "status": 400,
+                "error": { "type": "invalid_request_error", "message": "unsupported item type compaction" }
+            })
+            .to_string(),
+        );
+        let WsReplyAction::ResendUpstream(resent) = reply_messages_with_meta(
+            err,
+            &mut bridge,
+            Some(&meta),
+            None,
+            &mut sent_meta,
+            &mut opaque_retry,
+        )
+        .unwrap() else {
+            panic!("expected retry");
+        };
+        let body: Value = serde_json::from_str(resent.to_text().unwrap()).unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 3, "own reasoning must stay intact");
+        assert_eq!(input[0]["type"], "message");
+        assert_eq!(input[1]["type"], "reasoning");
+        assert_eq!(input[1]["id"], "rs_own");
+    }
+
+    #[test]
+    fn ws_rectifier_disabled_passes_rejection_through_without_retry() {
+        let meta = test_ws_meta(false);
+        let original = json!({
+            "type": "response.create",
+            "input": [
+                { "type": "compaction", "id": "cmp_official", "encrypted_content": "gAAAAABofficial" }
+            ]
+        });
+        let WsPrepareOutcome::Forward {
+            mut opaque_retry,
+            mut sent_meta,
+            ..
+        } = prepare_message_with_meta(Message::text(original.to_string()), "ws:test", Some(&meta))
+            .unwrap()
+        else {
+            panic!("expected Forward");
+        };
+        assert!(opaque_retry.is_none());
+        let mut bridge = None;
+        let err = Message::text(
+            json!({
+                "type": "error",
+                "status": 400,
+                "error": { "code": "invalid_encrypted_content", "message": "The encrypted content could not be verified." }
+            })
+            .to_string(),
+        );
+        match reply_messages_with_meta(
+            err.clone(),
+            &mut bridge,
+            Some(&meta),
+            None,
+            &mut sent_meta,
+            &mut opaque_retry,
+        )
+        .unwrap()
+        {
+            WsReplyAction::ToClient(msgs) => assert_eq!(msgs, vec![err]),
+            WsReplyAction::ResendUpstream(_) => panic!("must not retry when rectifier disabled"),
         }
     }
 }

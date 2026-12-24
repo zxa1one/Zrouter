@@ -794,6 +794,7 @@ function clientsView() {
       ${action("接管差异预览", "preview", row.id, { disabled: busy })}
       ${row.id === "codex" ? action(row.wsTrial ? "关闭长连接" : "开启长连接", "codex-trial", row.id, { disabled: busy || !row.attached || !row.activeId, title: "接管 Codex 后，可让同一次任务中的工具调用少传重复图片" }) : ""}
       ${row.id === "codex" && row.wsTrial ? pill(row.wsConnected ? "长连接已建立" : "已开启 · 等待连接", row.wsConnected ? "good" : "") : ""}
+      ${row.id === "codex" ? action("修复会话兼容", "repair-codex-sessions", row.id, { disabled: busy, title: "将路由压缩写入本地历史中的专用密文转换为官方与路由通用的标准摘要，修复切回官方直连时的解密报错" }) : ""}
       ${action("还原配置", "restore-client", row.id, { disabled: busy || (!row.attached && !row.pendingRecovery) })}
       ${row.id === "codex" && row.wsTrial ? '<small class="muted">仅统计普通请求的逐次流量和费用。变更连接方式后请重开客户端。</small>' : ""}
       ${row.protocol ? action("删除客户端", "delete-client", row.id, { disabled: busy || row.attached }) : ""}
@@ -1322,7 +1323,7 @@ $("disconnect").addEventListener("click", () => {
   change(async () => {
     await invoke("route_stop");
     if (codexWasAttached) {
-      toast("已恢复 Codex 官方直连配置。若 Codex 正在运行，请重启或用 codex resume 切回官方直连。");
+      toast("已恢复 Codex 官方直连配置并自动清理路由压缩密文。若 Codex 正在运行，请重启或用 codex resume 重新加载历史。");
     }
   });
 });
@@ -1499,6 +1500,16 @@ $("view").addEventListener("click", (event) => {
       confirmDialog("删除线路", `将删除「${line.name}」和它的 API Key。`, "删除", () => invoke("z_delete_line", { app, id })); break;
     case "delete-client":
       confirmDialog("删除客户端", `将移除「${label(clientRow)}」的接入记录。`, "删除", () => invoke("z_delete_client", { id })); break;
+    case "repair-codex-sessions":
+      change(async () => {
+        const report = await invoke("z_repair_codex_sessions");
+        if (report.repairedFiles > 0) {
+          toast(`已修复 ${report.repairedFiles} 个 Codex 会话（${report.repairedCompactionItems} 条压缩摘要，${report.repairedReasoningItems} 条思维链）。若相关对话正打开，请重开 ChatGPT / Codex 生效。`);
+        } else {
+          toast(`已检查 ${report.scannedFiles} 个 Codex 会话，无需修复。`);
+        }
+      });
+      break;
     case "restore-client": change(() => invoke("z_restore_client", { id })); break;
     case "preview":
       change(async () => {

@@ -1,6 +1,6 @@
 [package]
 name = "zrouter"
-version = "3.0.4"
+version = "3.0.5"
 description = "Zrouter local routing client powered by the CC Switch Rust engine"
 authors = ["Jason Young"]
 license = "MIT"

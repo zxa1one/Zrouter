@@ -257,18 +257,19 @@ fn repair_rollout_file(
         }
     }
 
-    let mut reader = BufReader::with_capacity(SCAN_CHUNK_BYTES, File::open(path)?);
     let temp = tempfile::Builder::new()
         .prefix(".zrouter-repair-")
         .suffix(".tmp")
         .tempfile_in(parent)?;
-    temp.as_file().set_permissions(orig_permissions)?;
 
     let mut compaction_items = 0usize;
     let mut reasoning_items = 0usize;
     let mut exact_length_preserved = true;
 
+    // 注意：必须在 temp.persist(path) 之前释放源文件 reader 句柄；
+    // Windows 下若同一进程仍持有目标文件句柄，原子替换会触发共享冲突失败。
     {
+        let mut reader = BufReader::with_capacity(SCAN_CHUNK_BYTES, File::open(path)?);
         let mut writer = BufWriter::with_capacity(SCAN_CHUNK_BYTES, temp.as_file());
         let mut line = Vec::new();
         loop {
@@ -300,6 +301,7 @@ fn repair_rollout_file(
     }
 
     temp.as_file().sync_all()?;
+    temp.as_file().set_permissions(orig_permissions)?;
     temp.persist(path).map_err(|e| e.error)?;
 
     Ok(Some(SingleFileRepair {

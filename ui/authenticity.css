@@ -1,7 +1,7 @@
-.auth-task { display: grid; gap: 9px; }
+.auth-task { display: grid; gap: 12px; }
 .auth-task .section-head { margin: 0; align-items: start; }
 .auth-task h2, .auth-terminal-card h2 { font-size: 15px; }
-.auth-help { color: var(--muted); font-size: 11px; line-height: 1.5; }
+.auth-help { color: var(--muted); font-size: 11.5px; line-height: 1.6; }
 .auth-task header .auth-help { margin: 3px 0 0 23px; }
 .auth-direct {
   display: inline-flex;
@@ -19,8 +19,8 @@
 .auth-fields {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 8px;
-  margin: 2px 0 9px;
+  gap: 10px 12px;
+  margin: 4px 0 12px;
 }
 .auth-fields label { grid-column: span 2; display: grid; min-width: 0; gap: 4px; font-size: 11px; font-weight: 650; }
 .auth-fields label:nth-child(-n+2) { grid-column: span 3; }
@@ -57,7 +57,7 @@
 .auth-progress progress::-webkit-progress-bar { background: #f2e3d2; }
 .auth-progress progress::-webkit-progress-value { background: var(--orange); }
 .auth-error { margin-top: 8px; font-size: 11px; }
-.auth-evidence { display: grid; gap: 10px; min-width: 0; }
+.auth-evidence { display: grid; gap: 14px; min-width: 0; }
 .auth-empty {
   display: flex;
   align-items: center;
@@ -161,8 +161,8 @@
   overflow-wrap: anywhere;
 }
 .auth-baseline-tag .icon { width: 13px; height: 13px; color: #9c6c37; }
-.auth-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; min-width: 0; }
-.auth-evidence-card { display: flex; flex-direction: column; gap: 6px; min-width: 0; height: auto; overflow: visible; }
+.auth-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; min-width: 0; }
+.auth-evidence-card { display: flex; flex-direction: column; gap: 8px; min-width: 0; height: auto; overflow: visible; }
 .auth-evidence-card .section-title { margin: 0 0 2px; }
 .auth-evidence-card > p { line-height: 1.5; flex-shrink: 0; overflow-wrap: anywhere; }
 .auth-evidence-card > .auth-raw:last-child { margin-bottom: 2px; }
@@ -171,10 +171,10 @@
 .auth-gateway-notice .pill { white-space: normal; }
 .auth-recheck dd { margin: 0; }
 .auth-recheck dl { margin: 5px 0 0; font-size: 11px; overflow-wrap: anywhere; }
-.auth-facts { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
-.auth-facts li { display: flex; align-items: start; gap: 7px; padding: 3px 0; }
-.auth-facts strong { display: block; font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }
-.auth-facts small { display: block; font-size: 10px; overflow-wrap: anywhere; }
+.auth-facts { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; }
+.auth-facts li { display: flex; align-items: start; gap: 8px; padding: 4px 0; }
+.auth-facts strong { display: block; font-size: 11.5px; line-height: 1.48; overflow-wrap: anywhere; }
+.auth-facts small { display: block; font-size: 11px; line-height: 1.5; margin-top: 2px; overflow-wrap: anywhere; }
 .auth-mark {
   display: grid;
   place-items: center;

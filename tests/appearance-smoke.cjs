@@ -70,6 +70,18 @@ function fixture() {
       case "z_panel_data": return {running:true, port:15722, requests:8, cost:1.23, clients:[{
         app:"claude", attached:true, primary:"main", primaryName:lines[0].name, lines, latency:145,
       }]};
+      case "z_site_bill": {
+        if (args.id === "second") throw "站点未提供可核对的实扣和用量，可导入账单 CSV。";
+        return { source:"sub2api", start:"2026-12-19", end:"2026-12-25",
+          total:{ requests:417, tokens:43365657, cached:35860000, output:165000, cost:"7.16481" },
+          models:{
+            "sample-model":{ requests:402, tokens:40000000, output:155000, cached:35300000, cost:"6.4" },
+            "other":{requests:15, tokens:3365657, output:10000, cached:560000, cost:"0.76481"},
+          },
+        };
+      }
+      case "z_csv_bill": return {source:"csv", start:"2026-12-25", end:"2026-12-25",
+        total:{requests:39,tokens:3106371,cost:"1.20557744"}, models:{}};
       case "z_traffic_stats": return {
         days: args?.range === "7d" ? 7 : (args?.range === "24h" ? 24 : 1),
         range: args?.range || "today",
@@ -375,7 +387,11 @@ async function terminateChrome(proc) {
       await until(()=>main.evalJS(`zrouterAppearance.preferences().theme === "${name}" && document.documentElement.dataset.theme === zrouterAppearance.resolved()`));
       assert.equal(await main.evalJS('JSON.parse(localStorage.getItem("zrouter-appearance"))?.theme || "light"'), name);
     };
-    const views = ["dashboard","clients","routes","authenticity","traffic","settings"];
+    const views = ["dashboard","clients","authenticity","traffic","routes","settings"];
+    assert.deepEqual(
+      await main.evalJS('[...document.querySelectorAll("nav [data-view]")].map(b => [b.dataset.view, b.textContent.trim()])'),
+      [["dashboard","控制中心"],["clients","客户端"],["authenticity","模型鉴真"],["traffic","流量与计费"],["routes","线路"],["settings","路由服务设置"]]
+    );
     async function navigate(view) {
       await main.evalJS(`document.querySelector('[data-view=${view}]').click()`);
       await until(()=>main.evalJS(`document.querySelector("#view").dataset.view === "${view}" && Boolean(document.querySelector("#view .card"))`));
@@ -503,6 +519,18 @@ async function terminateChrome(proc) {
           assert.deepEqual(pale,[],view);
         }
         await screen(main, theme+"-"+view);
+        if (view === "traffic") {
+          if (process.env.ZROUTER_SMOKE_SCREENSHOTS) {
+            await main.evalJS('document.querySelector(".traffic-oversize-strip")?.scrollIntoView({block:"center"})');
+            await wait(80);
+            await screen(main, theme+"-traffic-oversize");
+            await main.evalJS('document.querySelector("main").scrollTop = 0');
+          }
+          await main.evalJS('document.querySelector("[data-bill-action=open]").click()');
+          await until(() => main.evalJS('document.querySelector(".bill-price dd")?.textContent === "$16.52"'));
+          await screen(main,theme+"-bills");
+          await main.evalJS('document.querySelector("[data-traffic-overview]").click()');
+        }
       }
       await screen(menu, theme+"-menu");
       await navigate("routes");
@@ -582,7 +610,24 @@ async function terminateChrome(proc) {
     await screen(main,"dark-compact");
     await navigate("traffic");
     await wait(240);
+    await main.evalJS('document.querySelector("[data-bill-action=open]").click()');
+    await until(()=>main.evalJS('document.querySelector(".bill-price dd")?.textContent === "$16.52"'));
+    assert(await main.evalJS('document.documentElement.scrollWidth <= 880 && document.querySelector(".bill-message")?.textContent.includes("未提供")'));
+    await screen(main,"dark-bills-compact");
+    await main.evalJS('(()=>{const s=document.querySelector("[data-bill-filter=model]");s.value="sample-model";s.dispatchEvent(new Event("change",{bubbles:true}))})()');
+    assert.equal(await main.evalJS('document.querySelector(".bill-price dd").textContent'),"$16.00");
+    await main.evalJS('document.querySelector("[data-bill-days=\\"30\\"]").click()');
+    await until(()=>main.evalJS('test.calls.some(([n,a])=>n==="z_site_bill" && a.days===30)'));
+    await main.evalJS('(()=>{const f=document.querySelector("[data-bill-file]"), dt=new DataTransfer();dt.items.add(new File(["sample"],"sample.csv"));f.files=dt.files;f.dispatchEvent(new Event("change",{bubbles:true}))})()');
+    await until(()=>main.evalJS('document.querySelector(".bill-price dd")?.textContent === "$38.81"'));
+    await main.evalJS('document.querySelector("[data-bill-action=remove]").click()');
+    assert.equal(await main.evalJS('document.querySelector(".bill-price dd").textContent'),"$16.52");
+    await main.evalJS('document.querySelector("[data-traffic-overview]").click()');
     assert(await main.evalJS('document.documentElement.scrollWidth <= 880'), "traffic view must not overflow compact 880px width");
+    assert(await main.evalJS(`(() => {
+      const items = [...document.querySelectorAll(".traffic-oversize-item")].map(el => el.getBoundingClientRect());
+      return items.length === 3 && items[0].bottom < items[1].top && items[1].bottom < items[2].top;
+    })()`), "413 oversize switches must stack cleanly without crowding");
     assert(await main.evalJS('document.querySelectorAll(".traffic-hero-card").length === 3 && document.querySelector(".traffic-page").textContent.includes("谁在耗流量") && document.querySelector(".traffic-page").textContent.includes("TCP/TLS 估算") && document.querySelector(".traffic-page").textContent.includes("实测上传") && document.querySelector(".traffic-page").textContent.includes("估算上传") && document.querySelector(".traffic-page").textContent.includes("未发出正文")'));
     await main.evalJS('document.querySelector(".hero-diag-details summary").click()');
     assert(await main.evalJS('document.querySelector(".hero-diag-details").open && document.querySelector(".hero-diag-details").textContent.includes("网络连接失败") && document.querySelector(".hero-diag-details").textContent.includes("上传断流")'));

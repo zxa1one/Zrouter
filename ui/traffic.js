@@ -1,4 +1,5 @@
-function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr, icon, pill, sectionTitle, checked, selected }) {
+function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr, icon, pill, sectionTitle, checked, selected, getLines }) {
+  const bills = createTrafficBills({ invoke, notice, render, apps, html, icon, sectionTitle, selected, getLines });
   let stats = null;
   let config = null;
   let range = "today"; // "today" | "24h" | "7d"
@@ -22,23 +23,23 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
     {
       id: "raw",
       name: "原始模式",
-      desc: "不主动改写、不探测，100% 透传原请求，仅做被动流量统计。",
+      desc: "不改写、不探测，100% 原样透传，仅做被动流量统计。",
     },
     {
       id: "smart",
       name: "智能模式",
       badge: "推荐",
-      desc: "保留原始分辨率与像素（无损优先）+ 尊重隐私的增量上下文 + 兼容压缩。",
+      desc: "无损保留原图分辨率与像素，配合增量上下文与兼容压缩。",
     },
     {
       id: "data_saver",
       name: "省流模式",
-      desc: "1568px 缩放 + 高清 JPEG 有损（透明图保留 Alpha）；画质有轻微权衡。",
+      desc: "超 1568px 等比缩放 + 高清 JPEG 有损，透明图保留 Alpha。",
     },
     {
       id: "custom",
       name: "自定义模式",
-      desc: "缩放与 JPEG 有损完全独立控制，自由调节压缩算法、字节预算与提醒阈值。",
+      desc: "独立控制缩放、有损画质、压缩算法、预算与提醒阈值。",
     },
   ];
 
@@ -159,6 +160,7 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
   }
 
   async function refresh() {
+    if (bills.active()) return;
     try {
       const daysCompat = range === "7d" ? 7 : (range === "24h" ? 24 : 1);
       const next = await invoke("z_traffic_stats", { days: daysCompat, range, app: appFilter });
@@ -361,7 +363,7 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
           ${(s.unknownUploadRequests || 0) > 0 ? `<span class="warn">未知上传 <b>${s.unknownUploadRequests} 次</b></span>` : ""}
           <span>原始基准 <b>${fmtBytes(s.successRawUploadBytes ?? s.rawUploadBytes)}</b></span>
           <span>文件首传 <b>${fmtBytes(s.filesUploadBytes || 0)}</b></span>
-          <span>重试额外 <b>${fmtBytes(s.retryExtraBytes || 0)}</b>（${s.internalRetries ?? s.retryCount ?? 0} 次）</span>
+          <span>重试(${s.internalRetries ?? s.retryCount ?? 0}次) <b>${fmtBytes(s.retryExtraBytes || 0)}</b></span>
           <span class="${netSaved > 0 ? "good" : (netSaved < 0 ? "warn" : "")}">有效净省 <b>${fmtSignedBytes(s.savedRatio === null ? null : netSaved)}</b></span>
         </div>
         <div class="hero-est-note">TCP/TLS 估算（+4%，单独标注）：<strong>${fmtBytes(s.estimatedTcpTlsTotalBytes)}</strong></div>
@@ -388,15 +390,13 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
         </div>
         <div class="hero-strategy">${html(activeStrategyText)}</div>
         <div class="hero-meta">
-          <strong>网络少发</strong>：增量 ${s.incrementalRequests || 0} 次 · File ID ${s.filesApiRequests || 0} 次 · 净省 ${fmtSignedBytes(s.savedRatio === null ? null : netSaved)}<br>
-          <strong>本地缓存命中</strong>（免重复编码，非网络少发）：${c.imageHits || 0}/${c.imageLookups || 0}（${hitRate}，占内存 ${fmtBytes(c.imageMemoryBytes)}）
+          <div class="hero-meta-line"><strong>网络少发</strong>：增量 ${s.incrementalRequests || 0} 次 · File ID ${s.filesApiRequests || 0} 次 · 净省 ${fmtSignedBytes(s.savedRatio === null ? null : netSaved)}</div>
+          <div class="hero-meta-line"><strong>本地缓存</strong>（免重复编码）：${c.imageHits || 0}/${c.imageLookups || 0}（${hitRate} · ${fmtBytes(c.imageMemoryBytes)}）</div>
         </div>
         ${fb ? `<div class="hero-fallback">
-          <strong>最近异常/回退追踪</strong>（${html(fb.providerName || "—")} · ${fb.attemptCount || 1} 次尝试${fb.failureStageLabel ? ` · 阶段：${html(fb.failureStageLabel)}` : ""}）<br>
-          <span>来源：<b>${html(fmtSource(fb.errorSource, fb.finalStatus))}</b></span> ·
-          <span>上传：<b>${fb.totalUploadBytes === 0 && (fb.preparedUploadBytes || 0) > 0 ? `0 B（未发出请求体）` : fmtBytes(fb.totalUploadBytes ?? 0)}</b>（${html(fmtCertainty(fb.uploadCertainty))}）</span><br>
-          <span>首次错误：${html(fb.firstError || "—")}</span> ·
-          <span>最终结果：<b>${html(fb.finalOutcome || "—")}</b></span>
+          <div><strong>最近异常/回退追踪</strong>（${html(fb.providerName || "—")} · ${fb.attemptCount || 1} 次尝试${fb.failureStageLabel ? ` · 阶段：${html(fb.failureStageLabel)}` : ""}）</div>
+          <div><span>来源：<b>${html(fmtSource(fb.errorSource, fb.finalStatus))}</b></span> · <span>上传：<b>${fb.totalUploadBytes === 0 && (fb.preparedUploadBytes || 0) > 0 ? `0 B（未发出请求体）` : fmtBytes(fb.totalUploadBytes ?? 0)}</b>（${html(fmtCertainty(fb.uploadCertainty))}）</span></div>
+          <div><span>首次错误：${html(fb.firstError || "—")}</span> · <span>最终结果：<b>${html(fb.finalOutcome || "—")}</b></span></div>
         </div>` : `<div class="hero-fallback clean">当前范围内无回退或失败错误记录，线路运行平稳。</div>`}
       </article>
     </section>`;
@@ -672,6 +672,7 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
   }
 
   function layout() {
+    if (bills.active()) return bills.layout();
     const s = stats?.summary || {};
     const c = stats?.cache || {};
     const cfg = { ...defaultConfig(), ...(config || {}) };
@@ -679,6 +680,7 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
     const expanded = showAdvanced || cfg.mode === "custom";
 
     return `<div class="traffic-page">
+      ${bills.navigation()}
       <div class="traffic-top-bar">
         <div class="traffic-range-pills" role="group" aria-label="时间范围">
           ${[["today", "今日"], ["24h", "滚动 24 小时"], ["7d", "近 7 天"]].map(([k, label]) =>
@@ -722,17 +724,37 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
           const limText = curLim
             ? `已学习「${stats.currentProvider.providerName}」单次上限 ${(curLim.limitBytes / 1_000_000).toFixed(1)} MB（${curLim.enforcementStageLabel}，安全目标 ${(curLim.safeTargetBytes / 1_000_000).toFixed(2)} MB）`
             : "";
-          return `<div class="traffic-oversize-strip" style="margin-top:10px;padding:10px 12px;border-radius:10px;border:1px solid var(--line);display:grid;gap:6px">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-              <strong style="font-size:12.5px">超大上下文 413 保护与授权（智能模式默认纯无损）</strong>
-              ${limText ? pill(limText, "warn") : pill("默认不静默降画质或删图", "")}
+          return `<div class="traffic-oversize-strip">
+            <div class="traffic-oversize-head">
+              <strong>超大上下文 413 保护与授权</strong>
+              <div class="cluster">
+                ${limText ? pill(limText, "warn") : pill("默认纯无损 · 不静默降画质或删图", "")}
+              </div>
             </div>
-            <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px">
-              <label class="switch toggle"><input type="checkbox" role="switch" data-oversize-toggle="oversizeGuardEnabled" ${checked(cfg.oversizeGuardEnabled !== false)} ${saving ? "disabled" : ""}>启用超限保护与防重复 413 拦截</label>
-              <label class="switch toggle"><input type="checkbox" role="switch" data-oversize-toggle="allowOversizeLossyCompression" ${checked(cfg.allowOversizeLossyCompression)} ${saving ? "disabled" : ""}>超限时授权对较早历史图片分级压缩（保留当前轮原图）</label>
-              <label class="switch toggle"><input type="checkbox" role="switch" data-oversize-toggle="allowOversizeSummaryReplacement" ${checked(cfg.allowOversizeSummaryReplacement)} ${saving ? "disabled" : ""}>超限时授权以已有文字摘要替代较早历史图片</label>
+            <div class="traffic-oversize-toggles">
+              <label class="switch toggle traffic-oversize-item">
+                <input type="checkbox" role="switch" data-oversize-toggle="oversizeGuardEnabled" ${checked(cfg.oversizeGuardEnabled !== false)} ${saving ? "disabled" : ""}>
+                <span class="traffic-oversize-copy">
+                  <span>启用超限保护与防重复 413 拦截</span>
+                  <small>自动记忆线路请求体上限，避免超限请求反复失败重试</small>
+                </span>
+              </label>
+              <label class="switch toggle traffic-oversize-item">
+                <input type="checkbox" role="switch" data-oversize-toggle="allowOversizeLossyCompression" ${checked(cfg.allowOversizeLossyCompression)} ${saving ? "disabled" : ""}>
+                <span class="traffic-oversize-copy">
+                  <span>超限时授权对较早历史图片分级压缩</span>
+                  <small>始终保留当前轮原图，仅在无损优化后仍超限时生效</small>
+                </span>
+              </label>
+              <label class="switch toggle traffic-oversize-item">
+                <input type="checkbox" role="switch" data-oversize-toggle="allowOversizeSummaryReplacement" ${checked(cfg.allowOversizeSummaryReplacement)} ${saving ? "disabled" : ""}>
+                <span class="traffic-oversize-copy">
+                  <span>超限时授权以已有文字摘要替代较早历史图片</span>
+                  <small>仅复用上下文已有可靠描述，不生成空占位符，不调额外付费接口</small>
+                </span>
+              </label>
             </div>
-            <small class="muted">${html(stats?.oversizeOptimizationNotice || "正常请求保持原分辨率与无损；仅在超过当前线路已确认请求体上限且获得上方显式授权时，才会对较早历史图片分级压缩或复用上下文已有文字摘要。")}</small>
+            <p class="traffic-oversize-note">${html(stats?.oversizeOptimizationNotice || "正常请求保持原分辨率与无损；仅在超过当前线路已确认请求体上限且获得上方显式授权时，才会对较早历史图片分级压缩或复用上下文已有文字摘要。")}</p>
           </div>`;
         })() : ""}
         ${renderPreviewComparison()}
@@ -801,7 +823,7 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
           </div>
         </div>
         ${renderRecentTable()}
-        <p class="traffic-footnote" style="margin-top:10px">
+        <p class="traffic-footnote">
           核算口径：<strong>原始基准</strong>按每条成功逻辑请求计一次；<strong>实际发送</strong>包含首发、文件首传、兼容回退与跨线路重试的全部实测字节；失败/取消请求绝不产生正节省，净节省允许为负；<strong>本地缓存命中</strong>表示免重复解码编码，与实际网络少发字节分开统计；<strong>TCP/TLS 估算（+4%）</strong>单独标注。日志默认保留 30 天（上限 5 万条）并自动后台清理，绝不保存用户图片、提示词或凭据。
         </p>
       </section>
@@ -809,6 +831,13 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
   }
 
   function handleClick(target) {
+    if (bills.handleClick(target)) return true;
+    if (target.closest("[data-traffic-overview]")) {
+      bills.close();
+      render();
+      refresh().then(render);
+      return true;
+    }
     const rowToggle = target.closest("[data-traffic-row]");
     if (rowToggle) {
       const key = rowToggle.dataset.trafficRow || "";
@@ -886,6 +915,7 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
   }
 
   function handleChange(target) {
+    if (bills.handleChange(target)) return true;
     if (target.matches("[data-traffic-preview-file]")) {
       const file = target.files?.[0];
       if (!file) return true;
@@ -943,6 +973,7 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
   }
 
   return {
+    closeBills: bills.close,
     refresh,
     layout,
     handleClick,

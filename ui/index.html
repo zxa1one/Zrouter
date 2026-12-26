@@ -14,6 +14,7 @@
   <script defer src="dynamics.js"></script>
   <script defer src="companion.js"></script>
   <script defer src="authenticity.js"></script>
+  <script defer src="traffic-bills.js"></script>
   <script defer src="traffic.js"></script>
   <script defer src="route-models.js"></script>
   <script defer src="app.js"></script>
@@ -100,12 +101,12 @@
         <span id="companion-badge" class="stage-badge" data-playback="still"><i></i><span id="companion-mode">伴随立绘</span><svg class="icon" aria-hidden="true" hidden><use href="#i-repeat"/></svg></span>
       </section>
       <nav aria-label="主导航"><span class="nav-highlight" aria-hidden="true"></span>
-        <button type="button" data-view="dashboard" aria-current="page"><svg class="icon" aria-hidden="true"><use href="#i-dashboard"/></svg>路由控制中心</button>
-        <button type="button" data-view="clients"><svg class="icon" aria-hidden="true"><use href="#i-clients"/></svg>客户端接入</button>
-        <button type="button" data-view="routes"><svg class="icon" aria-hidden="true"><use href="#i-routes"/></svg>线路与备用队列</button>
+        <button type="button" data-view="dashboard" aria-current="page"><svg class="icon" aria-hidden="true"><use href="#i-dashboard"/></svg>控制中心</button>
+        <button type="button" data-view="clients"><svg class="icon" aria-hidden="true"><use href="#i-clients"/></svg>客户端</button>
         <button type="button" data-view="authenticity"><svg class="icon" aria-hidden="true"><use href="#i-authenticity"/></svg>模型鉴真</button>
-        <button type="button" data-view="traffic"><svg class="icon" aria-hidden="true"><use href="#i-traffic"/></svg>流量监控与优化</button>
-        <button type="button" data-view="settings"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg>本地路由服务设置</button>
+        <button type="button" data-view="traffic"><svg class="icon" aria-hidden="true"><use href="#i-traffic"/></svg>流量与计费</button>
+        <button type="button" data-view="routes"><svg class="icon" aria-hidden="true"><use href="#i-routes"/></svg>线路</button>
+        <button type="button" data-view="settings"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg>路由服务设置</button>
       </nav>
     </aside>
 
@@ -117,7 +118,7 @@
         <div class="breadcrumb">
           <span id="view-icon" aria-hidden="true"><svg class="icon"><use href="#i-dashboard"/></svg></span>
           <span>工作区</span><svg class="icon separator" aria-hidden="true"><use href="#i-chevron"/></svg>
-          <h1 id="view-title">路由控制中心</h1>
+          <h1 id="view-title">控制中心</h1>
         </div>
       </div>
       <div id="view"></div>

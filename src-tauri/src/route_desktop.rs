@@ -15,6 +15,7 @@ mod recovery;
 pub(crate) mod routing;
 pub(crate) mod secrets;
 mod shell;
+mod site_bill;
 mod storage;
 pub(crate) mod traffic;
 mod upstream;
@@ -903,6 +904,8 @@ pub fn run() {
             authenticity::z_export_authenticity,
             monitor::z_check_update,
             traffic::z_traffic_stats,
+            site_bill::z_site_bill,
+            site_bill::z_csv_bill,
             traffic::z_traffic_config,
             traffic::z_traffic_capabilities,
             traffic::z_set_traffic_capability_override,

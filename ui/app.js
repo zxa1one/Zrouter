@@ -7,8 +7,8 @@ if (navigator.userAgent.includes("Windows")) document.documentElement.dataset.pl
 const companion = createCompanionStage(invoke, notice);
 const readyAt = Date.now();
 const titles = {
-  dashboard: "路由控制中心", clients: "客户端接入", routes: "线路与备用队列",
-  authenticity: "模型鉴真", traffic: "流量监控与优化", settings: "本地路由服务设置",
+  dashboard: "控制中心", clients: "客户端", routes: "线路",
+  authenticity: "模型鉴真", traffic: "流量与计费", settings: "路由服务设置",
 };
 const apps = { claude: "Claude Code", codex: "Codex CLI", gemini: "Gemini CLI" };
 const wire = { claude: "Messages", codex: "Responses", gemini: "Gemini" };
@@ -83,6 +83,7 @@ const authenticity = createModelAuthenticity({
 });
 const trafficMonitor = createTrafficMonitor({
   invoke, notice, toast, render, apps, html, attr, icon, pill, sectionTitle, checked, selected,
+  getLines: () => data?.lines || {},
 });
 const throughput = (bytes) => `${(bytes / 1000).toFixed(1)} KB/s`;
 const countLabel = (value) => Number(value || 0).toLocaleString("zh-CN");
@@ -366,6 +367,7 @@ async function startRouting() {
 
 function setView(next) {
   if (!titles[next]) next = "dashboard";
+  if (view === "traffic" && next !== "traffic") trafficMonitor.closeBills();
   if (view !== next && next === "dashboard") {
     hasDashboardLogs = false;
     lastRequestIds = undefined;
@@ -976,7 +978,7 @@ function settingsView() {
     <label class="full">故障转移状态码<input name="failoverStatuses" value="${prefs.failoverStatuses.join(", ")}" placeholder="429, 500, 502, 503, 504"></label>
     <label class="switch toggle full"><input name="failoverTimeout" type="checkbox" role="switch" ${checked(prefs.failoverTimeout)}>请求超时触发故障转移</label>
     <label class="full">请求抓包 · 仅保留在内存中（可能含代码和对话）<select id="capture-limit">${[0,20,50,100,200].map(n=>`<option value="${n}" ${selected(captureLimit,n)}>${n?"最近 "+n+" 条":"关闭并清空"}</option>`).join("")}</select></label>
-    <h2 class="full">安全限额保护</h2>
+    <h2 class="full settings-divider">安全限额保护</h2>
     <label>单日消费上限（USD）<input type="number" name="dailyUsd" min="0.000001" max="1000000" step="0.000001" placeholder="留空关闭" value="${attr(data.budget?.limits.dailyUsd)}"></label>
     <label>每 60 秒请求上限<input type="number" name="requestsPerMinute" min="1" max="100000" placeholder="留空关闭" value="${attr(data.budget?.limits.requestsPerMinute)}"></label>
     <div class="full safety-readout">
@@ -984,7 +986,7 @@ function settingsView() {
       <small>近 60 秒 ${countLabel(data.budget?.requestsLastMinute)} 次。费用按上游已报告且有价格的用量累计，当地午夜重置。</small>
       ${action("发送测试通知", "test-notification", "", { icon: "pulse", disabled: busy })}
     </div>
-    <h2 class="full">桌面与后台</h2>
+    <h2 class="full settings-divider">桌面与后台</h2>
     <label class="switch toggle"><input name="tray" type="checkbox" role="switch" ${checked(prefs.tray)}>关闭主窗口后在后台运行</label>
     <label>托盘状态摘要<select name="trayStatus">
       ${Object.entries({off:"关闭",line:"显示当前线路简名",cost:"显示今日估算费用"}).map(([value,text]) => `<option value="${value}" ${selected(value,prefs.trayStatus || "off")}>${text}</option>`).join("")}

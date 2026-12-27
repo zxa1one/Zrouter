@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::proxy::traffic_optimizer::network_guard::{
-    build_counting_body, classify_reqwest_transport_failure, ErrorSource, FailureStage,
-    SendTelemetry, UploadCertainty,
+    classify_reqwest_transport_failure, timed_counting_body, ErrorSource, FailureStage,
+    SendTelemetry, UploadCertainty, UploadTiming,
 };
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -189,6 +189,7 @@ impl RequestForwarder {
                 if !body.is_empty() {
                     request = request.header(http::header::CONTENT_LENGTH, prepared_len.to_string());
                 }
+                let timing = UploadTiming::default();
                 #[cfg(test)]
                 let mut post_delivery_test_fault: Option<String> = None;
                 #[cfg(test)]
@@ -197,7 +198,7 @@ impl RequestForwarder {
                 {
                     if threshold >= prepared_len && prepared_len > 0 {
                         post_delivery_test_fault = Some(msg);
-                        build_counting_body(body.clone(), delivered_counter.clone())
+                        timed_counting_body(body.clone(), delivered_counter.clone(), timing.clone())
                     } else {
                         crate::proxy::traffic_optimizer::network_guard::test_fault_injection::build_counting_body_with_fault(
                             body.clone(),
@@ -207,10 +208,10 @@ impl RequestForwarder {
                         )
                     }
                 } else {
-                    build_counting_body(body.clone(), delivered_counter.clone())
+                    timed_counting_body(body.clone(), delivered_counter.clone(), timing.clone())
                 };
                 #[cfg(not(test))]
-                let counting_body = build_counting_body(body.clone(), delivered_counter.clone());
+                let counting_body = timed_counting_body(body.clone(), delivered_counter.clone(), timing.clone());
                 let header_deadline = if request_is_streaming {
                     Some(effective_deadline.expect("streaming requests have a header deadline"))
                 } else {
@@ -233,7 +234,7 @@ impl RequestForwarder {
                             );
                             break Err((err, tel));
                         }
-                        let tel = SendTelemetry::for_http_response(
+                        let mut tel = SendTelemetry::for_http_response(
                             response.status().as_u16(),
                             prepared_len,
                             delivered,
@@ -241,6 +242,7 @@ impl RequestForwarder {
                             None,
                             None,
                         );
+                        timing.apply(attempt_started.into_std(), &mut tel);
                         break Ok((response, tel));
                     }
                     Err(SendError::FirstByteTimeout) => {

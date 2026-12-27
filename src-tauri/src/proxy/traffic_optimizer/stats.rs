@@ -497,15 +497,10 @@ impl RequestTrafficAccumulator {
         if is_est {
             self.partial_estimated = true;
         }
-        if telemetry.connect_ms.is_some() {
-            self.connect_ms = telemetry.connect_ms;
-        }
-        if telemetry.upload_ms.is_some() {
-            self.upload_ms = telemetry.upload_ms;
-        }
-        if telemetry.ttfb_ms.is_some() {
-            self.ttfb_ms = telemetry.ttfb_ms;
-        }
+        // A retry must never inherit timings from another attempt.
+        self.connect_ms = telemetry.connect_ms;
+        self.upload_ms = telemetry.upload_ms;
+        self.ttfb_ms = telemetry.ttfb_ms;
         if telemetry.failure_stage != FailureStage::None {
             self.last_failure_stage = telemetry.failure_stage;
             self.last_error_source = telemetry.error_source;
@@ -1584,6 +1579,17 @@ mod tests {
             None,
             r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read_file"}}]}}]}"#
         ));
+    }
+
+    #[test]
+    fn retried_request_keeps_per_attempt_timings_separate() {
+        let mut acc = RequestTrafficAccumulator::new("codex", "session-abc");
+        let first = SendTelemetry::for_http_response(429, 32, 32, 45, Some(10), Some(5));
+        let retry = SendTelemetry::success(32, 32, 20, None, None);
+        acc.record_wire_send_outcome("a", AttemptKind::Primary, "identity", &first, 429, "", "");
+        acc.record_wire_send_outcome("a", AttemptKind::CompatFallback, "identity", &retry, 200, "", "");
+        assert_eq!(acc.attempts[0].connect_ms, Some(10));
+        assert_eq!((acc.connect_ms, acc.upload_ms, acc.ttfb_ms), (None, None, Some(20)));
     }
 
     #[test]

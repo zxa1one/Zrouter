@@ -471,6 +471,39 @@ impl SendTelemetry {
     }
 }
 
+/// First and final hand-off of the body to the local HTTP transport.
+/// The first interval includes pool wait and setup, not necessarily a new TCP connection.
+#[derive(Clone, Default)]
+pub(crate) struct UploadTiming {
+    first: Arc<std::sync::OnceLock<Instant>>,
+    last: Arc<std::sync::OnceLock<Instant>>,
+}
+
+impl UploadTiming {
+    pub(crate) fn mark(&self, first: bool, last: bool) {
+        if first || last {
+            let now = Instant::now();
+            if first {
+                let _ = self.first.set(now);
+            }
+            if last {
+                let _ = self.last.set(now);
+            }
+        }
+    }
+
+    pub(crate) fn apply(&self, start: Instant, telemetry: &mut SendTelemetry) {
+        if let (Some(first), Some(last)) = (self.first.get(), self.last.get()) {
+            let ready = first.saturating_duration_since(start).as_millis() as u64;
+            let done = last.saturating_duration_since(start).as_millis() as u64;
+            if telemetry.ttfb_ms.is_some_and(|ms| done <= ms) {
+                telemetry.connect_ms = Some(ready);
+                telemetry.upload_ms = Some(done.saturating_sub(ready));
+            }
+        }
+    }
+}
+
 /// 将 `Bytes` 包装为 16 KiB 零拷贝分块流，实时记录被 HTTP 客户端传输层读取交付的字节数。
 ///
 /// 配合请求上显式设置的 `Content-Length` 头使用：
@@ -478,18 +511,27 @@ impl SendTelemetry {
 /// - 建连（DNS / TCP / TLS）失败时传输层尚未发送正文，配合 `is_connect()` 判定可将请求体上传量精确记为 0 B；
 /// - 上传途中连接中断时，可通过 `counter` 观测已交付给本地传输层的字节，并标注为 `TransportDelivered`。
 pub fn build_counting_body(bytes: Bytes, counter: Arc<AtomicU64>) -> reqwest::Body {
+    timed_counting_body(bytes, counter, UploadTiming::default())
+}
+
+pub(crate) fn timed_counting_body(
+    bytes: Bytes,
+    counter: Arc<AtomicU64>,
+    timing: UploadTiming,
+) -> reqwest::Body {
     if bytes.is_empty() {
         return reqwest::Body::default();
     }
     let total = bytes.len();
-    let stream = futures::stream::unfold((bytes, 0usize, counter), move |(buf, offset, ctr)| async move {
+    let stream = futures::stream::unfold((bytes, 0usize, counter, timing), move |(buf, offset, ctr, timing)| async move {
         if offset >= total {
             return None;
         }
         let end = (offset + STREAMING_BODY_CHUNK_BYTES).min(total);
         let chunk = buf.slice(offset..end);
         ctr.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-        Some((Ok::<Bytes, std::io::Error>(chunk), (buf, end, ctr)))
+        timing.mark(offset == 0, end == total);
+        Some((Ok::<Bytes, std::io::Error>(chunk), (buf, end, ctr, timing)))
     });
     reqwest::Body::wrap_stream(stream)
 }
@@ -1237,6 +1279,22 @@ impl NetworkHealthGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_intervals_need_complete_ordered_observations() {
+        let t = UploadTiming::default();
+        let start = Instant::now();
+        let mut tel = SendTelemetry::success(32, 32, 50, None, None);
+        t.first.set(start + Duration::from_millis(8)).unwrap();
+        t.apply(start, &mut tel);
+        assert_eq!((tel.connect_ms, tel.upload_ms), (None, None));
+        t.last.set(start + Duration::from_millis(20)).unwrap();
+        t.apply(start, &mut tel);
+        assert_eq!((tel.connect_ms, tel.upload_ms), (Some(8), Some(12)));
+        let mut early = SendTelemetry::success(32, 32, 15, None, None);
+        t.apply(start, &mut early);
+        assert_eq!((early.connect_ms, early.upload_ms), (None, None));
+    }
 
     #[test]
     fn upstream_processing_error_400_distinguished_from_param_400() {

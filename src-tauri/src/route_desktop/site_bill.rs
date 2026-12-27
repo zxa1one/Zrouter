@@ -110,6 +110,8 @@ pub(super) struct Bill {
     end: NaiveDate,
     total: Usage,
     models: BTreeMap<String, Usage>,
+    daily: BTreeMap<NaiveDate, Usage>,
+    model_daily: BTreeMap<String, BTreeMap<NaiveDate, Usage>>,
 }
 
 impl Bill {
@@ -126,6 +128,8 @@ impl Bill {
                 cost: Decimal::ZERO,
             },
             models: BTreeMap::new(),
+            daily: BTreeMap::new(),
+            model_daily: BTreeMap::new(),
         }
     }
 
@@ -151,6 +155,28 @@ impl Bill {
         Ok(())
     }
 
+    fn record_day(
+        &mut self,
+        date: NaiveDate,
+        name: Option<&str>,
+        row: Usage,
+    ) -> Result<(), String> {
+        self.record(name, row)?;
+        let add_day = |days: &mut BTreeMap<NaiveDate, Usage>| -> Result<(), String> {
+            let total = match days.get(&date) {
+                Some(existing) => existing.merge(row)?,
+                None => row,
+            };
+            days.insert(date, total);
+            Ok(())
+        };
+        add_day(&mut self.daily)?;
+        if let Some(model) = name {
+            add_day(self.model_daily.entry(model.trim().to_owned()).or_default())?;
+        }
+        Ok(())
+    }
+
     fn finish(self) -> Result<Self, String> {
         if self.total.tokens == 0 {
             return Err(EMPTY.into());
@@ -168,17 +194,10 @@ fn sub_bill(data: &Value, start: NaiveDate, end: NaiveDate) -> Result<Bill, Stri
     {
         return Err("站点计价单位并非 USD，未参与比较。".into());
     }
-    if let Some(rows) = data["model_stats"].as_array().filter(|r| !r.is_empty()) {
-        for row in rows {
-            bill.record(
-                Some(row["model"].as_str().ok_or(INVALID)?),
-                Usage::sub(row)?,
-            )?;
-        }
-    } else if start == end && data["usage"]["today"].is_object() {
-        bill.record(None, Usage::sub(&data["usage"]["today"])?)?;
-    } else if let Some(rows) = data["daily_usage"].as_array() {
-        let mut dates = std::collections::HashSet::new();
+    // The same charges can be returned grouped by model AND by day.
+    // Parse them separately so the headline rate never double counts.
+    let daily = |rows: &[Value]| -> Result<Bill, String> {
+        let mut days = Bill::new("sub2api", start, end);
         for row in rows {
             let day = row["date"]
                 .as_str()
@@ -186,12 +205,57 @@ fn sub_bill(data: &Value, start: NaiveDate, end: NaiveDate) -> Result<Bill, Stri
                 .parse::<NaiveDate>()
                 .map_err(|_| INVALID)?;
             if (start..=end).contains(&day) {
-                if !dates.insert(day) {
+                if days.daily.contains_key(&day) {
                     return Err(INVALID.into());
                 }
-                bill.record(None, Usage::sub(row)?)?;
+                days.record_day(day, None, Usage::sub(row)?)?;
             }
         }
+        Ok(days)
+    };
+    if let Some(rows) = data["model_stats"].as_array().filter(|r| !r.is_empty()) {
+        for row in rows {
+            bill.record(
+                Some(row["model"].as_str().ok_or(INVALID)?),
+                Usage::sub(row)?,
+            )?;
+        }
+        // Some gateways ignore start_date/end_date and always return a
+        // rolling window. For historical periods only trust dated evidence.
+        let dated = data["daily_usage"].as_array().map(|rows| daily(rows));
+        if end < Local::now().date_naive() && dated.is_none() {
+            return Err("站点未提供可核对日期的历史明细，请导入 CSV。".into());
+        }
+        if let Some(result) = dated {
+            match result {
+                Ok(days)
+                    if days.total.tokens == bill.total.tokens
+                        && days.total.requests == bill.total.requests
+                        && (days.total.cost - bill.total.cost).abs() <= Decimal::new(1, 6) =>
+                {
+                    bill.daily = days.daily;
+                    if bill.models.len() == 1 {
+                        if let Some(model) = bill.models.keys().next() {
+                            bill.model_daily.insert(model.clone(), bill.daily.clone());
+                        }
+                    }
+                }
+                other if end < Local::now().date_naive() => return other?.finish(),
+                _ => {}
+            }
+        }
+        if start == end {
+            bill.daily.insert(start, bill.total);
+            for (model, usage) in &bill.models {
+                bill.model_daily
+                    .insert(model.clone(), BTreeMap::from([(start, *usage)]));
+            }
+        }
+    } else if start == end && end == Local::now().date_naive() && data["usage"]["today"].is_object()
+    {
+        bill.record_day(end, None, Usage::sub(&data["usage"]["today"])?)?;
+    } else if let Some(rows) = data["daily_usage"].as_array() {
+        bill = daily(rows)?;
     } else if data["usage"]["today"].is_object() {
         return Err("站点未返回分日账单。可切换到「今日」或导入 CSV。".into());
     } else {
@@ -249,7 +313,8 @@ fn new_api_bill(
         if tokens == 0 {
             continue;
         }
-        bill.record(
+        bill.record_day(
+            date,
             Some(row["model_name"].as_str().ok_or(INVALID)?),
             Usage {
                 requests: 1,
@@ -315,7 +380,8 @@ fn parse_csv(text: &str) -> Result<Bill, String> {
         let output = read(3)?;
         let cached = read(4)?;
         let tokens = add(add(read(2)?, output)?, add(cached, read(5)?)?)?;
-        bill.record(
+        bill.record_day(
+            date,
             Some(field(1)),
             Usage {
                 requests: 1,
@@ -365,12 +431,11 @@ async fn query(
     endpoint: &str,
     key: &str,
     new_api: bool,
-    days: u8,
+    period: (NaiveDate, NaiveDate),
     proxy: &GlobalProxyConfig,
 ) -> Result<Bill, String> {
-    if !matches!(days, 1 | 7 | 30) {
-        return Err("账单时间范围无效。".into());
-    }
+    let (start, end) = period;
+    let days = (end - start).num_days() + 1;
     if key.trim().is_empty() {
         return Err("线路未配置 API Key。".into());
     }
@@ -396,8 +461,6 @@ async fn query(
         url.set_path(&format!("{root}{suffix}"));
         url
     };
-    let end = Local::now().date_naive();
-    let start = end - Days::new(u64::from(days - 1));
     if !new_api {
         let mut target = url("/v1/usage");
         target
@@ -434,12 +497,26 @@ async fn query(
     )
 }
 
+fn period(days: u8, dates: Option<[NaiveDate; 2]>) -> Result<(NaiveDate, NaiveDate), String> {
+    let today = Local::now().date_naive();
+    match dates {
+        Some([start, end]) if start <= end && end <= today && (end - start).num_days() < 90 => {
+            Ok((start, end))
+        }
+        None if matches!(days, 1 | 2 | 7 | 30) => {
+            Ok((today - Days::new(u64::from(days - 1)), today))
+        }
+        _ => Err("请选择截至今日、最多 90 天的有效账单日期。".into()),
+    }
+}
+
 #[tauri::command]
 pub(super) async fn z_site_bill(
     state: State<'_, AppState>,
     app: String,
     id: String,
     days: u8,
+    dates: Option<[NaiveDate; 2]>,
 ) -> Result<Bill, String> {
     let app = client(&app)?;
     let row = load_line(&state.db, &app, &id)?;
@@ -449,7 +526,14 @@ pub(super) async fn z_site_bill(
         .as_ref()
         .is_some_and(|cfg| cfg.kind == Kind::NewApi);
     let proxy = state.db.get_global_proxy_config().await?;
-    let bill = query(&line.endpoint, &line.key, new_api, days, &proxy).await?;
+    let bill = query(
+        &line.endpoint,
+        &line.key,
+        new_api,
+        period(days, dates)?,
+        &proxy,
+    )
+    .await?;
     if bill.models.keys().any(|name| name.contains(&line.key)) {
         return Err(INVALID.into());
     }
@@ -486,6 +570,30 @@ mod tests {
     }
 
     #[test]
+    fn daily_and_model_charges_must_reconcile() {
+        let (yesterday, today) = period(2, None).unwrap();
+        assert!(period(1, Some([today, yesterday])).is_err());
+        let mut data = json!({"model_stats":[{"model":"one","total_tokens":800,"requests":4,"actual_cost":2}],
+            "daily_usage":[{"date":yesterday,"total_tokens":500,"requests":2,"actual_cost":1},
+                {"date":today,"total_tokens":300,"requests":2,"actual_cost":1}]});
+        let bill = sub_bill(&data, yesterday, today).unwrap();
+        assert_eq!(bill.total.tokens, 800);
+        assert_eq!(bill.model_daily["one"][&today].tokens, 300);
+        data["daily_usage"][0]["actual_cost"] = json!(3);
+        assert!(sub_bill(&data, yesterday, today).unwrap().daily.is_empty());
+        let only_today =
+            json!({"usage":{"today":{"total_tokens":500,"requests":2,"actual_cost":1}}});
+        assert!(sub_bill(&only_today, yesterday, yesterday).is_err());
+        // A rolling model total must not be reported as yesterday's charge.
+        let historical = sub_bill(&data, yesterday, yesterday).unwrap();
+        assert_eq!(historical.total.tokens, 500);
+        assert_eq!(historical.total.cost, Decimal::from(3));
+        assert!(historical.models.is_empty());
+        data["daily_usage"] = Value::Null;
+        assert!(sub_bill(&data, yesterday, yesterday).is_err());
+    }
+
+    #[test]
     fn rejects_incomplete_bills_and_wrong_periods() {
         let day = Local::now().date_naive();
         let yesterday = day - Days::new(1);
@@ -511,6 +619,8 @@ mod tests {
             2026-12-24T01:02:03+08:00,private,\"a,b\",5,0,5,10,$0.00021,30\r\n";
         let bill = parse_csv(text).unwrap();
         assert_eq!(bill.total.tokens, 1380);
+        assert_eq!(bill.daily[&bill.start].tokens, 20);
+        assert_eq!(bill.model_daily["a,b"][&bill.end].tokens, 1360);
         assert_eq!(bill.models["a,b"].requests, 2);
         assert_eq!(bill.total.cost, Decimal::new(21001, 8));
         assert_eq!(bill.start.to_string(), "2026-12-24");
@@ -560,25 +670,35 @@ mod tests {
             &format!("{base}/gateway/v1/responses"),
             "fixture-key",
             false,
-            7,
+            period(7, None).unwrap(),
             &proxy,
         )
         .await
         .unwrap();
         assert_eq!(sub.total.cost, Decimal::new(1041, 2));
-        let recent = query(&format!("{base}/new/v1"), "fixture-key", false, 1, &proxy)
-            .await
-            .unwrap();
+        let recent = query(
+            &format!("{base}/new/v1"),
+            "fixture-key",
+            false,
+            period(1, None).unwrap(),
+            &proxy,
+        )
+        .await
+        .unwrap();
         assert_eq!(recent.source, "newApiRecent");
         assert_eq!(recent.total.tokens, 200);
         assert_eq!(recent.total.cost, Decimal::new(3, 3));
         assert_eq!(recent.total.requests, 2);
-        assert!(
-            query(&format!("{base}/redirect"), "fixture-key", false, 7, &proxy)
-                .await
-                .unwrap_err()
-                .contains("307")
-        );
+        assert!(query(
+            &format!("{base}/redirect"),
+            "fixture-key",
+            false,
+            period(7, None).unwrap(),
+            &proxy
+        )
+        .await
+        .unwrap_err()
+        .contains("307"));
         task.abort();
     }
 }

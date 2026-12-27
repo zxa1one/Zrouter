@@ -1,3 +1,5 @@
+mod cache_watch;
+
 use crate::{
     app_config::AppType,
     database::Database,
@@ -1580,6 +1582,8 @@ pub fn query_stats_range(db: &Database, range: &str, app_filter: &str) -> Result
         "trend24hMeta": trend_24h_meta,
         "trend7d": trend_7d,
         "recent": recent,
+        // Usage tables can be absent in traffic-only databases. Keep diagnostics available.
+        "cacheDrops": cache_watch::query(&conn, range_start, app_filter).unwrap_or_default(),
         "cache": opt.cache_snapshot(),
         "config": active_cfg,
         "capabilities": opt.capabilities.list_status_views(),

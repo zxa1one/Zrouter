@@ -11,6 +11,7 @@ use super::upstream_pool::{
     self, PoolKey, PooledIo, PooledStream, ProxySocket, RawRequest, Taken, TrackedBody,
     UpstreamPool,
 };
+use super::traffic_optimizer::network_guard::UploadTiming;
 use super::ProxyError;
 use bytes::Bytes;
 use futures::{stream::Stream, StreamExt};
@@ -65,14 +66,20 @@ impl OriginalHeaderCases {
 
 /// 16 KiB 零拷贝定长请求体流，为 hyper-util 回退路径提供精确流式交付计数（同时维持定长 `Content-Length`）。
 struct CountingBytesBody {
+    timing: UploadTiming,
     data: Bytes,
     offset: usize,
     counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl CountingBytesBody {
-    fn new(data: Bytes, counter: std::sync::Arc<std::sync::atomic::AtomicU64>) -> Self {
+    fn new(
+        data: Bytes,
+        counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        timing: UploadTiming,
+    ) -> Self {
         Self {
+            timing,
             data,
             offset: 0,
             counter,
@@ -94,6 +101,7 @@ impl hyper::body::Body for CountingBytesBody {
         const CHUNK: usize = 16 * 1024;
         let end = (self.offset + CHUNK).min(self.data.len());
         let chunk = self.data.slice(self.offset..end);
+        self.timing.mark(self.offset == 0, end == self.data.len());
         self.offset = end;
         self.counter
             .fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -456,6 +464,7 @@ pub async fn send_request_tracked_with_counters(
         .as_ref()
         .filter(|cases| !cases.cases.is_empty())
     {
+        let mut timing = UploadTiming::default();
         // Primary path: use raw write + hyper handshake for exact header casing
         let result = tokio::time::timeout(
             timeout,
@@ -471,6 +480,7 @@ pub async fn send_request_tracked_with_counters(
                     stale_retry_counter.clone(),
                     pre_send_flag.clone(),
                 )),
+                &mut timing,
             ),
         )
         .await;
@@ -504,6 +514,7 @@ pub async fn send_request_tracked_with_counters(
                     None,
                 );
                 tel.stale_retry_body_bytes = stale;
+                timing.apply(started, &mut tel);
                 return Ok((resp, tel));
             }
             Ok(Err(RawExchangeError::Final(e))) => {
@@ -533,6 +544,7 @@ pub async fn send_request_tracked_with_counters(
         }
     }
 
+    let timing = UploadTiming::default();
     // Fallback: hyper-util Client (title-case headers, no proxy support) — 使用 16 KiB 计数流追踪真实交付字节
     let mut req = http::Request::builder()
         .method(method)
@@ -540,6 +552,7 @@ pub async fn send_request_tracked_with_counters(
         .body(CountingBytesBody::new(
             Bytes::from(body),
             written_body_counter.clone(),
+            timing.clone(),
         ))
         .map_err(|e| {
             let err = ProxyError::ForwardFailed(format!("Failed to build request: {e}"));
@@ -601,6 +614,7 @@ pub async fn send_request_tracked_with_counters(
         None,
     );
     tel.stale_retry_body_bytes = stale;
+    timing.apply(started, &mut tel);
     // Not tied to the pool: this body ends with its own pooled hyper-util connection.
     Ok((
         ProxyResponse::Hyper(resp.map(TrackedBody::untracked)),
@@ -704,6 +718,7 @@ async fn send_raw_request_tracked(
         std::sync::Arc<std::sync::atomic::AtomicU64>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     )>,
+    timing: &mut UploadTiming,
 ) -> Result<ProxyResponse, RawExchangeError> {
     let scheme = uri.scheme_str().unwrap_or("https");
     let host = uri
@@ -738,6 +753,7 @@ async fn send_raw_request_tracked(
         header_len,
         body_len,
         tracker,
+        timing,
         method,
         proxy_url.is_none(),
         async {
@@ -773,7 +789,10 @@ async fn exchange_raw_request(
     connect: impl Future<Output = Result<PooledStream, ProxyError>>,
 ) -> Result<ProxyResponse, RawExchangeError> {
     let body_len = request.bytes.len() as u64;
-    exchange_raw_request_tracked(pool, key, request, 0, body_len, None, method, direct, connect).await
+    exchange_raw_request_tracked(
+        pool, key, request, 0, body_len, None, &mut UploadTiming::default(), method, direct, connect,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -788,6 +807,7 @@ async fn exchange_raw_request_tracked(
         std::sync::Arc<std::sync::atomic::AtomicU64>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     )>,
+    timing: &mut UploadTiming,
     method: &http::Method,
     direct: bool,
     connect: impl Future<Output = Result<PooledStream, ProxyError>>,
@@ -809,6 +829,7 @@ async fn exchange_raw_request_tracked(
     };
     let fresh_error = if let Taken::Idle(stream) = pool.take(key) {
         log::debug!("[UpstreamPool] upstream connection: reused idle connection");
+        timing.mark(body_len > 0, false);
         let error = match upstream_pool::write_raw_request_tracked(
             pool,
             key,
@@ -818,17 +839,21 @@ async fn exchange_raw_request_tracked(
         )
         .await
         {
-            Ok(io) => match do_hyper_response(io, method.clone()).await {
-                Ok(response) => return Ok(response),
-                Err(error) if direct => error,
-                Err(error) => return Err(RawExchangeError::Final(error)),
-            },
+            Ok(io) => {
+                timing.mark(false, body_len > 0);
+                match do_hyper_response(io, method.clone()).await {
+                    Ok(response) => return Ok(response),
+                    Err(error) if direct => error,
+                    Err(error) => return Err(RawExchangeError::Final(error)),
+                }
+            }
             Err(failure) if direct || !failure.wrote_bytes => failure.error,
             Err(failure) => return Err(RawExchangeError::Final(failure.error)),
         };
         log::debug!("[UpstreamPool] retrying on a new raw connection: {error}");
         // 复用连接失效准备重连：将旧连接已实时记录的正文字节转存到 stale_retry_counter，新连接从 0 重新记账
         archive_stale_attempt();
+        *timing = UploadTiming::default();
         // For direct requests this replaces the existing hyper-util replay. A
         // failure here must not fall through to a third attempt. Through a proxy
         // we only get here if TCP did not accept any bytes of the failed write.
@@ -843,6 +868,7 @@ async fn exchange_raw_request_tracked(
     };
 
     let stream = connect.await.map_err(fresh_error)?;
+    timing.mark(body_len > 0, false);
     let io = upstream_pool::write_raw_request_tracked(
         pool,
         key,
@@ -852,6 +878,7 @@ async fn exchange_raw_request_tracked(
     )
     .await
     .map_err(|failure| fresh_error(failure.error))?;
+    timing.mark(false, body_len > 0);
     do_hyper_response(io, method.clone())
         .await
         .map_err(fresh_error)
@@ -2408,6 +2435,27 @@ mod tests {
         assert_eq!(server.accepted(), 1, "a 204 response must be reused");
     }
 
+    #[tokio::test]
+    async fn tracked_http_paths_measure_body_handoff_before_headers() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let server = TestServer::start(|_| Reply::fixed(b"done".to_vec())).await;
+        let url = server.url();
+        for raw in [true, false] {
+            let (method, headers, cases, body) = pool_test_request();
+            let mut ext = http::Extensions::new();
+            if raw {
+                ext.insert(cases);
+            }
+            let (response, t) = send_request_tracked(
+                url.parse().unwrap(), &url, method, headers, ext, body,
+                std::time::Duration::from_secs(5), None,
+            ).await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert!(t.connect_ms.unwrap() + t.upload_ms.unwrap() <= t.ttfb_ms.unwrap());
+            response.bytes_with_limit(1024).await.unwrap();
+        }
+    }
+
     /// Control for the wire-bytes assertions above: the hyper-util fallback does not
     /// reproduce the raw path's bytes (it title-cases the header names and emits them in
     /// its own order), so a request that silently fell back would fail
@@ -2427,6 +2475,7 @@ mod tests {
             .body(CountingBytesBody::new(
                 Bytes::from(body),
                 std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                UploadTiming::default(),
             ))
             .expect("fallback request builds");
         *req.headers_mut() = headers;

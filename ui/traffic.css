@@ -780,3 +780,59 @@
   .bill-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
   .bill-metrics .bill-price { grid-column: 1 / -1; }
 }
+
+.cache-drops > div, .bill-history-head, .bill-dates, .bill-conversion, .bill-models {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.traffic-stages {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: 4px 0 6px;
+}
+.traffic-stages div { display: grid; gap: 4px; padding: 10px; background: var(--paper); border-radius: 8px; }
+.traffic-stages b { font: 600 13px var(--mono); color: var(--ink); }
+.traffic-stages div:last-child { background: var(--orange-tint); }
+.traffic-stages div:last-child b { color: var(--orange-ink); }
+.bill-dates, .bill-history, .bill-history-head { margin-top: 12px; }
+.bill-history-head, .bill-conversion { justify-content: space-between; }
+.bill-history-head button { font-size: 12px; padding: 5px 10px; }
+.bill-history-head b { color: var(--orange-ink); font-variant-numeric: tabular-nums; }
+.bill-history {
+  display: grid;
+  gap: 14px;
+  background: var(--surface-soft);
+  border-radius: 10px;
+  padding: 14px;
+  font-size: 12px;
+  min-width: 0;
+}
+.bill-conversion input { width: 92px; font-size: 12px; }
+.bill-dates input { width: 150px; }
+.bill-plot, .bill-models { max-height: 290px; overflow: auto; }
+.bill-day {
+  display: grid;
+  grid-template-columns: 86px 1.35fr 1fr 1fr 1.2fr;
+  gap: 14px;
+  padding: 9px 0;
+  font-variant-numeric: tabular-nums;
+  align-items: center;
+  overflow-wrap: anywhere;
+}
+.bill-day > span:nth-last-child(-n+2) { text-align: right; }
+.bill-day b, .bill-models b { font-weight: 600; color: var(--ink); }
+.bill-day i { display: block; height: 4px; background: var(--line-subtle); margin-top: 5px; border-radius: 4px; }
+.bill-day i span { display: block; height: 100%; border-radius: 4px; background: var(--orange-ink); }
+.bill-day > div:nth-child(3) i span { background: var(--green-ink); }
+.bill-labels, .bill-models { color: var(--muted); font-size: 11px; }
+.bill-labels { position: sticky; top: 0; background: var(--surface-soft); padding-top: 4px; border-bottom: 1px solid var(--line-subtle); }
+.bill-models { border-top: 1px solid var(--line-subtle); padding-top: 12px; }
+@media (max-width: 800px) {
+  .traffic-stages { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bill-day { min-width: 460px; gap: 8px; font-size: 11px; }
+}

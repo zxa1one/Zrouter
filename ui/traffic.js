@@ -106,6 +106,39 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
     return parts.join(" · ");
   }
 
+  function renderStages(r) {
+    const { connectMs: ready, ttfbMs: headers, firstTokenMs: first } = r;
+    // On an interrupted upload legacy logs store elapsed time to failure.
+    const sent = headers == null ? null : r.uploadMs;
+    const known = (v) => Number.isFinite(v) && v >= 0;
+    const wait = [ready, sent, headers].every(known) ? headers - ready - sent : null;
+    const stages = [
+      ["发送准备", ready, "含连接池等待或建连"],
+      ["本地交付", sent, "交给本机传输层，不代表对端已收完"],
+      ["等待响应头", wait, "从本地交付结束到收到响应头"],
+      ["首次输出 · 累计", first, "从本次尝试开始到首次有效输出，含推理或工具调用"],
+    ];
+    if (!stages.some(([, v]) => known(v))) return "";
+    return `<div class="traffic-stages">${stages.map(([name, value, hint]) =>
+      `<div title="${hint}"><span>${name}</span><b>${known(value) ? value === 0 ? "&lt;1 ms" : value.toLocaleString() + " ms" : "—"}</b></div>`
+    ).join("")}</div>`;
+  }
+
+  function renderCacheDrops() {
+    const drops = stats?.cacheDrops || [];
+    if (!drops.length) return "";
+    const percentage = (ratio) => (ratio * 100).toFixed(1) + "%";
+    return `<section class="traffic-alert-banner cache-drops" role="status">
+      <strong>缓存命中率曾连续下降</strong>
+      ${drops.map((d) => `<div>
+        <span>${new Date(d.time * 1000).toLocaleString("zh-CN", { month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", hour12:false })} · ${html(apps[d.app] || d.app)} · ${html(d.providerName)} · ${html(d.model)}</span>
+        <b>${percentage(d.before)} → ${percentage(d.after)}</b>
+        <span>连续 ${d.count} 次低命中，估计少命中 ${d.extraTokens.toLocaleString("zh-CN")} Token</span>
+      </div>`).join("")}
+      <small>对比同一会话、线路和模型中相邻不超过 2 分钟、输入长度相近的请求。仅提醒，不切线。可检查是否更改了对话前缀或缓存设置。</small>
+    </section>`;
+  }
+
   function fmtBytes(bytes) {
     if (bytes === null || bytes === undefined) return "—";
     const raw = Number(bytes || 0);
@@ -631,6 +664,7 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
 
           const detailRow = isOpen ? `<tr class="traffic-detail-row"><td colspan="7">
             <div class="traffic-detail-box">
+              ${renderStages(r)}
               <div class="detail-meta-strip">
                 <span>线路：<b>${html(r.providerName || "—")}</b>（${html(r.protocol || "—")}）</span>
                 <span>结果来源：<b>${html(fmtSource(r.errorSource, r.status))}</b></span>
@@ -701,6 +735,7 @@ function createTrafficMonitor({ invoke, notice, toast, render, apps, html, attr,
         ${alerts.slice(0, 3).map((a) => `<small>• ${html(a.detail)}</small>`).join("")}
       </section>` : ""}
 
+      ${renderCacheDrops()}
       ${renderTopAnswers(s, c, cfg)}
 
       <section class="card">

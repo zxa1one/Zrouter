@@ -72,7 +72,11 @@ function fixture() {
       }]};
       case "z_site_bill": {
         if (args.id === "second") throw "站点未提供可核对的实扣和用量，可导入账单 CSV。";
-        return { source:"sub2api", start:"2026-12-19", end:"2026-12-25",
+        return { source:"sub2api", start:"2026-12-24", end:"2026-12-25",
+          daily:{
+            "2026-12-24":{ requests:220, tokens:20000000, cached:17500000, output:65000, cost:"3.2" },
+            "2026-12-25":{ requests:197, tokens:23365657, cached:18360000, output:100000, cost:"3.96481" },
+          },
           total:{ requests:417, tokens:43365657, cached:35860000, output:165000, cost:"7.16481" },
           models:{
             "sample-model":{ requests:402, tokens:40000000, output:155000, cached:35300000, cost:"6.4" },
@@ -83,6 +87,7 @@ function fixture() {
       case "z_csv_bill": return {source:"csv", start:"2026-12-25", end:"2026-12-25",
         total:{requests:39,tokens:3106371,cost:"1.20557744"}, models:{}};
       case "z_traffic_stats": return {
+        cacheDrops: [{app:"codex",providerName:"主线路",model:"sample-model",time:Math.floor(Date.now()/1000),before:0.98,after:0.16,count:2,extraTokens:164000}],
         days: args?.range === "7d" ? 7 : (args?.range === "24h" ? 24 : 1),
         range: args?.range || "today",
         appFilter: args?.app || "",
@@ -148,7 +153,7 @@ function fixture() {
         trend24hMeta: { mode: "rolling_24h", bucketCount: 24, bucketSeconds: 3600, description: "完整滚动 24 小时（24 个连续 1 小时桶，覆盖最近 86,400 秒）" },
         trend7d: Array.from({ length: 7 }, (_, i) => ({ bucket: `12-1${i + 3}`, label: `12-1${i + 3}`, requests: i === 6 ? 8 : 0, rawUploadBytes: i === 6 ? 484442112 : 0, wireUploadBytes: i === 6 ? 19020000 : 0, wireDownloadBytes: i === 6 ? 512000 : 0, netSavedBytes: i === 6 ? 405748992 : 0, savedBytes: i === 6 ? 405748992 : 0 })),
         recent: [
-          { requestId: "req-ok-1", time: Math.floor(Date.now() / 1000) - 8, app: "codex", providerName: lines[0].name, model: "gpt-5.3-codex", sessionId: "sess:demo01", protocol: "openai_responses", status: 200, outcome: "succeeded", rawRequestBytes: 60293120, optimizedRequestBytes: 2450, preparedUploadBytes: 1280, wireRequestBytes: 1280, filesUploadBytes: 0, retryExtraBytes: 0, totalUploadBytes: 1280, uploadCertainty: "confirmed", retryCount: 0, responseBytes: 4200, imageCount: 14, duplicateImageCount: 14, rawImageBytes: 60200000, optimizedImageBytes: 0, optimizationMode: "smart", incrementalUsed: true, filesApiUsed: false, wireEncoding: "zstd", cacheHits: 14, netSavedBytes: 60291840, savedBytes: 60291840, latencyMs: 320, ttfbMs: 45, firstTokenMs: 110, attempts: [{ attemptIndex: 1, kind: "primary", status: 200, preparedUploadBytes: 1280, wireUploadBytes: 1280, uploadCertainty: "confirmed", failureStage: "", failureStageLabel: "", errorSource: "", errorSummary: "" }] },
+          { requestId: "req-ok-1", time: Math.floor(Date.now() / 1000) - 8, app: "codex", providerName: lines[0].name, model: "gpt-5.3-codex", sessionId: "sess:demo01", protocol: "openai_responses", status: 200, outcome: "succeeded", rawRequestBytes: 60293120, optimizedRequestBytes: 2450, preparedUploadBytes: 1280, wireRequestBytes: 1280, filesUploadBytes: 0, retryExtraBytes: 0, totalUploadBytes: 1280, uploadCertainty: "confirmed", retryCount: 0, responseBytes: 4200, imageCount: 14, duplicateImageCount: 14, rawImageBytes: 60200000, optimizedImageBytes: 0, optimizationMode: "smart", incrementalUsed: true, filesApiUsed: false, wireEncoding: "zstd", cacheHits: 14, netSavedBytes: 60291840, savedBytes: 60291840, latencyMs: 320, connectMs: 12, uploadMs: 3, ttfbMs: 45, firstTokenMs: 110, attempts: [{ attemptIndex: 1, kind: "primary", status: 200, preparedUploadBytes: 1280, wireUploadBytes: 1280, uploadCertainty: "confirmed", failureStage: "", failureStageLabel: "", errorSource: "", errorSummary: "" }] },
           { requestId: "req-connect-0b", time: Math.floor(Date.now() / 1000) - 30, app: "codex", providerName: lines[0].name, model: "gpt-5.3-codex", sessionId: "sess:demo01", protocol: "openai_responses", status: 502, outcome: "failed", rawRequestBytes: 5890000, optimizedRequestBytes: 5890000, preparedUploadBytes: 3950584, wireRequestBytes: 0, filesUploadBytes: 0, retryExtraBytes: 0, totalUploadBytes: 0, uploadCertainty: "confirmed", failureStage: "tls_handshake", failureStageLabel: "TLS 握手", errorSource: "local_transport", errorClass: "tls_handshake_failed", retryCount: 0, responseBytes: 0, imageCount: 2, duplicateImageCount: 2, rawImageBytes: 5800000, optimizedImageBytes: 5800000, optimizationMode: "smart", incrementalUsed: false, filesApiUsed: false, wireEncoding: "gzip", cacheHits: 2, netSavedBytes: 0, savedBytes: 0, latencyMs: 3200, ttfbMs: null, firstTokenMs: null, attempts: [{ attemptIndex: 1, kind: "primary", status: 0, preparedUploadBytes: 3950584, wireUploadBytes: 0, uploadCertainty: "confirmed", failureStage: "tls_handshake", failureStageLabel: "TLS 握手", errorSource: "local_transport", errorSummary: "连接建立失败（TLS 握手） | 请求体上传：0 B" }] },
         ],
         cache: { imageEntries: 14, imageMemoryBytes: 16200000, imageLookups: 112, imageHits: 98, activeSessions: 1, cachedFiles: 0, incrementalHits: 7, filesApiHits: 0 },
@@ -613,9 +618,21 @@ async function terminateChrome(proc) {
     await main.evalJS('document.querySelector("[data-bill-action=open]").click()');
     await until(()=>main.evalJS('document.querySelector(".bill-price dd")?.textContent === "$16.52"'));
     assert(await main.evalJS('document.documentElement.scrollWidth <= 880 && document.querySelector(".bill-message")?.textContent.includes("未提供")'));
+    await main.evalJS('document.querySelector("[data-bill-action=trend]").click()');
+    assert(await main.evalJS('document.querySelectorAll(".bill-day").length === 3 && document.querySelector(".bill-plot").textContent.includes("$16.00")'));
+    await main.evalJS('(()=>{const s=document.querySelector("[data-bill-rate]");s.value="0.09";s.dispatchEvent(new Event("change",{bubbles:true}))})()');
+    assert(await main.evalJS('document.querySelector(".bill-history-head").textContent.includes("¥1.48") && document.documentElement.scrollWidth <= 880'));
     await screen(main,"dark-bills-compact");
+    await main.evalJS('document.querySelector(".bill-history").scrollIntoView({block:"center"})');
+    await screen(main,"dark-bills-trend");
     await main.evalJS('(()=>{const s=document.querySelector("[data-bill-filter=model]");s.value="sample-model";s.dispatchEvent(new Event("change",{bubbles:true}))})()');
     assert.equal(await main.evalJS('document.querySelector(".bill-price dd").textContent'),"$16.00");
+    assert(await main.evalJS('!document.querySelector(".bill-plot") && document.querySelector(".bill-history").textContent.includes("分模型日账单")'));
+    await main.evalJS('document.querySelector("[data-bill-days=\\"2\\"]").click()');
+    await until(()=>main.evalJS('test.calls.some(([n,a])=>n==="z_site_bill" && a.days===2 && !a.dates)'));
+    await main.evalJS('document.querySelector("[data-bill-days=\\"-1\\"]").click()');
+    await until(()=>main.evalJS('test.calls.some(([n,a])=>n==="z_site_bill" && a.dates && a.dates[0]===a.dates[1])'));
+    await main.evalJS('document.querySelector("[data-bill-action=custom]").click();document.querySelector("[data-bill-action=apply]").click()');
     await main.evalJS('document.querySelector("[data-bill-days=\\"30\\"]").click()');
     await until(()=>main.evalJS('test.calls.some(([n,a])=>n==="z_site_bill" && a.days===30)'));
     await main.evalJS('(()=>{const f=document.querySelector("[data-bill-file]"), dt=new DataTransfer();dt.items.add(new File(["sample"],"sample.csv"));f.files=dt.files;f.dispatchEvent(new Event("change",{bubbles:true}))})()');
@@ -631,6 +648,9 @@ async function terminateChrome(proc) {
     assert(await main.evalJS('document.querySelectorAll(".traffic-hero-card").length === 3 && document.querySelector(".traffic-page").textContent.includes("谁在耗流量") && document.querySelector(".traffic-page").textContent.includes("TCP/TLS 估算") && document.querySelector(".traffic-page").textContent.includes("实测上传") && document.querySelector(".traffic-page").textContent.includes("估算上传") && document.querySelector(".traffic-page").textContent.includes("未发出正文")'));
     await main.evalJS('document.querySelector(".hero-diag-details summary").click()');
     assert(await main.evalJS('document.querySelector(".hero-diag-details").open && document.querySelector(".hero-diag-details").textContent.includes("网络连接失败") && document.querySelector(".hero-diag-details").textContent.includes("上传断流")'));
+    assert(await main.evalJS('document.querySelector(".cache-drops").textContent.includes("164,000")'));
+    await main.evalJS('document.querySelector("[data-traffic-row=\\"req-ok-1\\"]").click()');
+    assert(await main.evalJS('Array.from(document.querySelectorAll(".traffic-stages b"),x=>x.textContent).join(",")==="12 ms,3 ms,30 ms,110 ms"'));
     await main.evalJS('document.querySelector("[data-traffic-row=\\"req-connect-0b\\"]").click()');
     await until(() => main.evalJS('Boolean(document.querySelector(".traffic-detail-row")) && document.querySelector(".traffic-detail-row").textContent.includes("TLS 握手") && document.querySelector(".traffic-detail-row").textContent.includes("本地 502")'));
     await main.evalJS('document.querySelector("[data-traffic-range=\\"24h\\"]").click()');
